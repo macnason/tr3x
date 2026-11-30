@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.9
+
 - A picture that ends a message no longer draws over Reply. Its blank rows were trimmed as trailing space, so the text under it and Reply printed over the picture.
 - Threads with many HTML embeds keep all their pictures. A pane holds 16 MiB of pictures and a full-density snapshot takes up to 9, so scrolling back showed older embeds as blank rows. The newest pictures now draw at full density and older ones at half (a quarter of the pixels), within 24 MiB.
 
