@@ -1059,17 +1059,10 @@ return {{}}"#,
             lines.push(String::new());
             lines.push(format!("{pad}{BLUE}●{RESET} {DIM}Starting…{RESET}"));
         }
-        let mut text = String::from("\x1b[?2026h\x1b[H\x1b[2J");
-        text.push_str(Painter::clear());
-        for (i, line) in lines.iter().take(self.rows).enumerate() {
-            text.push_str(&format!("\x1b[{};1H{line}", i + 1));
-        }
-        if let Some((r, c)) = folder_cursor {
-            text.push_str(&format!("\x1b[{r};{c}H\x1b[?25h"));
-        } else if self.menu.is_none() && self.focus.is_none() {
-            let below = usize::from(pictures.is_some());
-            let (r, c) = (first_body + below + cursor.0 + 1, left + 3 + cursor.1);
-            // Under the box, over the chips: above it there's only the border.
+        let typing = folder_cursor.is_none() && self.menu.is_none() && self.focus.is_none();
+        // Under the box, over the chips: above it there's only the border.
+        let bottom = first_body + body.len() + 1;
+        let covered = if typing {
             let thread = json!({
                 "modelSelection": {"instanceId": self.settings.instance},
                 "projectId": self.project,
@@ -1080,7 +1073,24 @@ return {{}}"#,
                 Some(&thread),
                 &Value::Null,
             );
-            let bottom = first_body + body.len() + 1;
+            self.slash.covers((bottom, bottom), self.rows)
+        } else {
+            0..0
+        };
+        let mut text = String::from("\x1b[?2026h\x1b[H\x1b[2J");
+        text.push_str(Painter::clear());
+        // The menu's rows leave out what it covers: clearing a row takes its text but not a
+        // picture on it, such as the model chip's logo.
+        for (i, line) in lines.iter().take(self.rows).enumerate() {
+            if !covered.contains(&(i + 1)) {
+                text.push_str(&format!("\x1b[{};1H{line}", i + 1));
+            }
+        }
+        if let Some((r, c)) = folder_cursor {
+            text.push_str(&format!("\x1b[{r};{c}H\x1b[?25h"));
+        } else if typing {
+            let below = usize::from(pictures.is_some());
+            let (r, c) = (first_body + below + cursor.0 + 1, left + 3 + cursor.1);
             text.push_str(&self.slash.draw(
                 &mut self.painter,
                 (bottom, bottom),

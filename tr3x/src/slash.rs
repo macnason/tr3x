@@ -898,19 +898,12 @@ impl Slash {
         self.hint.as_ref().map(|(_, h)| h.as_str())
     }
 
-    /// Draws the menu next to the input's rows `top..=bottom` (1-based) in a pane `rows` tall:
-    /// above when it fits there, else below, else wherever there's more room. `left` and
-    /// `width` are the column.
-    pub fn draw(
-        &mut self,
-        painter: &mut Painter,
-        (top, bottom): (usize, usize),
-        rows: usize,
-        left: usize,
-        width: usize,
-    ) -> String {
+    /// The screen rows (1-based) `draw` puts the menu on, next to the input's rows
+    /// `top..=bottom` in a pane `rows` tall: above when it fits there, else below, else
+    /// wherever there's more room. Empty while it's closed.
+    pub fn covers(&self, (top, bottom): (usize, usize), rows: usize) -> std::ops::Range<usize> {
         if !self.is_open() || self.menu.items.is_empty() {
-            return String::new();
+            return 0..0;
         }
         let want = self.menu.items.len().min(ROWS);
         let (above, below) = (top.saturating_sub(1), rows.saturating_sub(bottom));
@@ -923,6 +916,20 @@ impl Slash {
         } else {
             (bottom + 1, below)
         };
+        first..first + height
+    }
+
+    /// Draws the menu on the rows `covers` gives. `left` and `width` are the column.
+    pub fn draw(
+        &mut self,
+        painter: &mut Painter,
+        input: (usize, usize),
+        rows: usize,
+        left: usize,
+        width: usize,
+    ) -> String {
+        let covered = self.covers(input, rows);
+        let (first, height) = (covered.start, covered.len());
         if height == 0 {
             return String::new();
         }
