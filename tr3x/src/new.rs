@@ -71,6 +71,8 @@ enum Loaded {
     Switched(u64, Result<(Arc<Env>, Value, ShellState), String>),
     /// A picture made ready to send.
     Picture(picture::Ready),
+    /// Paths for an `@word` came back: the menu shows them on the next draw.
+    Found,
 }
 
 struct NewThread {
@@ -557,6 +559,11 @@ impl NewThread {
         tx: mpsc::UnboundedSender<Loaded>,
         (cols, rows): (usize, usize),
     ) -> NewThread {
+        let mut slash = Slash::for_new(&[]);
+        let found = tx.clone();
+        slash.search_with(client.clone(), move || {
+            let _ = found.send(Loaded::Found);
+        });
         NewThread {
             client,
             selection: 0,
@@ -578,7 +585,7 @@ impl NewThread {
             logos: HashMap::new(),
             editor: Editor::default(),
             escape: Escape::default(),
-            slash: Slash::for_new(&[]),
+            slash,
             focus: None,
             menu: None,
             folder: None,
@@ -652,6 +659,7 @@ impl NewThread {
         match result {
             Ok((env, config, shell)) => {
                 self.note = None;
+                self.slash.set_client(env.clone());
                 self.client = env;
                 self.load(config, &shell);
             }
@@ -1847,6 +1855,7 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
                     Loaded::Picture(ready) => if let Some(why) = ui.images.ready(ready) {
                         ui.note = Some((why, true));
                     },
+                    Loaded::Found => {}
                 },
             }
             ui.draw();

@@ -9,7 +9,8 @@
 //! starts with `/` is a command: /settle, /snooze 2h, /wake, /pin, /unpin, /archive, /stop,
 //! /model NAME, /effort LEVEL, /open, /width comfortable|wide|full|t3, /reply inline|pane,
 //! /details on|off, /clear.
-//! `/` first opens a menu of those, the provider's commands and skills (`slash`).
+//! `/` first opens a menu of those, the provider's commands and skills (`slash`); `$` the
+//! skills, and `@` the thread's files.
 //!
 //! A pasted picture, or a dropped one, rides on the next message (`paste`). It shows as a chip
 //! over the input; its ✕, or Backspace at the start of the input, takes it off.
@@ -367,6 +368,8 @@ pub(crate) enum Done {
     Pasted(Got),
     /// The provider's predicted next prompt, `{runId, text}`, or null.
     Suggestion(Value),
+    /// Paths for an `@word` came back: the menu shows them on the next draw.
+    Found,
 }
 
 /// Reply's rows at most, as a share of a pane it shares with the conversation, and the
@@ -2092,7 +2095,11 @@ impl Composer {
         let (tx, done) = mpsc::unbounded_channel();
         let config_task = (!dozing).then(|| follow_t3(&client, &thread_id, &tx));
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        let slash = Slash::new();
+        let mut slash = Slash::new();
+        let found = tx.clone();
+        slash.search_with(client.clone(), move || {
+            let _ = found.send(Done::Found);
+        });
         let mut composer = Composer {
             config_task,
             thread_id,
@@ -2219,6 +2226,7 @@ impl Composer {
             Done::Link(url) => self.link = Some(url),
             Done::Logos(logos) => self.logos = logos,
             Done::Pasted(got) => self.pasted(got),
+            Done::Found => {}
             Done::Suggestion(item) => {
                 self.suggestion = match (item["runId"].as_str(), item["text"].as_str()) {
                     (Some(run), Some(text)) if !text.trim().is_empty() => {
