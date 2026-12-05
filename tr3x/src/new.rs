@@ -925,6 +925,17 @@ return {{}}"#,
         }
     }
 
+    fn slash_thread(&self) -> Value {
+        let mut thread = json!({
+            "modelSelection": {"instanceId": self.settings.instance},
+            "projectId": self.project,
+        });
+        if let Mode::Existing(path) = &self.mode {
+            thread["worktreePath"] = json!(path);
+        }
+        thread
+    }
+
     fn report_folder(&mut self) {
         let Some(dir) = self.start_folder() else {
             return;
@@ -1063,17 +1074,14 @@ return {{}}"#,
         // Under the box, over the chips: above it there's only the border.
         let bottom = first_body + body.len() + 1;
         let covered = if typing {
-            let thread = json!({
-                "modelSelection": {"instanceId": self.settings.instance},
-                "projectId": self.project,
-            });
+            let thread = self.slash_thread();
             self.slash.sync(
                 &self.editor,
                 Some(&self.config),
                 Some(&thread),
                 &Value::Null,
             );
-            self.slash.covers((bottom, bottom), self.rows)
+            self.slash.covers((1, bottom), self.rows)
         } else {
             0..0
         };
@@ -1091,13 +1099,11 @@ return {{}}"#,
         } else if typing {
             let below = usize::from(pictures.is_some());
             let (r, c) = (first_body + below + cursor.0 + 1, left + 3 + cursor.1);
-            text.push_str(&self.slash.draw(
-                &mut self.painter,
-                (bottom, bottom),
-                self.rows,
-                left,
-                width,
-            ));
+            text.push_str(
+                &self
+                    .slash
+                    .draw(&mut self.painter, (1, bottom), self.rows, left, width),
+            );
             let hint_room = inner.saturating_sub(cursor.1 + 1);
             if let Some(hint) = self.slash.hint().filter(|_| hint_room >= 4) {
                 text.push_str(&format!(
@@ -2196,5 +2202,18 @@ mod tests {
         let first = pick(&mut ui, "b");
         assert!(ui.select("b").is_none());
         assert_eq!(ui.selection, first);
+    }
+
+    #[test]
+    fn new_thread_slash_uses_picked_existing_worktree() {
+        let mut ui = two_projects();
+        ui.mode = Mode::Existing("/repo-wt/feat".into());
+        assert_eq!(ui.slash_thread()["worktreePath"], "/repo-wt/feat");
+
+        ui.mode = Mode::Local;
+        assert!(ui.slash_thread().get("worktreePath").is_none());
+
+        ui.mode = Mode::New;
+        assert!(ui.slash_thread().get("worktreePath").is_none());
     }
 }
