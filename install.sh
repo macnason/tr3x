@@ -126,7 +126,7 @@ t3_up() {
 if ! t3_up; then
   if [ "$OS" = Linux ]; then
     no "T3's server isn't running"
-    say "  Start it and keep it running with: t3 service install"
+    say "  Start it and keep it running with: t3 up"
     say "  (or open the T3 Code app), then run this again."
     exit 1
   fi

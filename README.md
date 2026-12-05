@@ -35,7 +35,7 @@ its own: every message, approval and setting goes to T3.
 
 | | |
 | --- | --- |
-| **Needs** | A Mac or Linux machine, [Rex](https://www.superlogical.com/rex), T3 Code running with at least one project |
+| **Needs** | A Mac or Linux machine, [Rex](https://www.superlogical.com/rex), T3 Code running with at least one project: the app, or headless with `t3 up` |
 | **Optional** | Chrome or Chromium for HTML previews; [sup](https://github.com/superultrainc/sup) for pull requests, which the drawer offers to add |
 
 ```sh
@@ -46,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/macnason/tr3x/master/install.sh | s
 - Adds tr3x's actions and keys to Rex's config and switches Rex to **T3 Code**. Sync runs
   whenever Rex does.
 - Pairs this machine's T3, then offers the other machines on your tailnet that run T3.
-- On a Mac it opens Rex and T3 Code if they aren't running. On Linux it runs Rex's server as a
-  service.
+- On a Mac it opens Rex, and T3 Code unless T3 already runs headless. On Linux it runs Rex's
+  server as a service.
 
 `tr3x doctor` checks each part and says how to fix it. `tr3x uninstall` undoes
 [every step](docs/how-it-works.md#install-in-detail). `tr3x updates notify` or `off` stops
@@ -66,9 +66,12 @@ automatic updates. From a clone, `sh install.sh` builds with cargo instead.
 
 ## More machines
 
-- **An always-on host.** Agents stop when their T3 quits. Run T3 as a service
-  (`t3 service install`) on a Linux box or a Mac you leave on, and install tr3x there. It prints
-  the `rex hosts add` command for your other devices, which then need only Rex.
+- **Headless.** tr3x talks to T3's server, never its window. `t3 up` runs T3 as a background
+  service, so agents keep going with the app closed. Want the app sometimes too?
+  [App or headless](docs/hosting.md#app-or-headless) hands over between them.
+- **An always-on host.** Agents stop when their T3 quits. Run T3 headless on a Linux box or a
+  Mac you leave on, and install tr3x there. It prints the `rex hosts add` command for your
+  other devices, which then need only Rex.
   [Choosing the host](docs/hosting.md) has the rest.
 - **Another machine.** `tr3x pair` finds the machines on your tailnet that run T3 and pairs each.
 - **Your phone.** Rex for iPhone shows the same session. Run **Fit to This Device** there.
