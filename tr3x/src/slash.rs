@@ -4,15 +4,21 @@
 //! A `/word` later in the message lists only skills, whose `$name` T3 takes anywhere, and only
 //! those the word starts or begins a part of, so a path like `/etc` rarely opens it.
 //!
+//! As in T3, a `$word` anywhere lists the skills alone (`$5` is money, not a skill), and an
+//! `@word` the files and folders under the thread's folder whose path it matches, which T3's
+//! server searches for (`projects.searchEntries`).
+//!
 //! What a pick puts in the input is what T3 puts there, and the message goes out as plain text
 //! the same way: a provider command as `/name `, a skill as `$name `, which T3's server turns
-//! into the provider's own skill call (ClaudeSkillDispatch.ts for Claude).
+//! into the provider's own skill call (ClaudeSkillDispatch.ts for Claude), and a file as a
+//! Markdown link to it, which T3 shows as a chip and the agent reads as a path.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use serde_json::Value;
+use serde_json::{Value, json};
 use t3client::env::Env;
 use t3client::models;
 
@@ -23,6 +29,10 @@ use crate::picker::{Item, Menu};
 /// Rows the menu shows at most; more scroll.
 const ROWS: usize = 8;
 
+/// T3's composer: how long typing rests before `@` searches, and the most it lists.
+const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+const SEARCH_LIMIT: usize = 80;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// One of tr3x's own commands, run in Reply.
@@ -30,6 +40,9 @@ pub enum Kind {
     /// The provider's slash command, sent to the agent.
     Command,
     Skill,
+    /// A file or folder `@` found, by its path in the thread's folder.
+    File,
+    Folder,
 }
 
 #[derive(Clone, Debug)]
@@ -60,10 +73,29 @@ impl Entry {
         }
     }
 
+    /// A file or folder, with its folder as the description, as T3's menu shows it.
+    fn path(path: &str, kind: Kind) -> Entry {
+        let folder = path.rfind('/').map_or("", |i| &path[..i]);
+        let mut e = Entry::new(kind, "", folder, None);
+        e.name = path.to_string();
+        e
+    }
+
+    /// What the menu shows: a file by its name, a folder with a `/` after it.
+    fn label(&self) -> String {
+        let base = || clean(self.name.rsplit('/').next().unwrap_or(&self.name));
+        match self.kind {
+            Kind::File => base(),
+            Kind::Folder => format!("{}/", base()),
+            _ => self.name.clone(),
+        }
+    }
+
     /// What a pick puts in the input.
     fn insert(&self) -> String {
         match self.kind {
             Kind::Skill => format!("${} ", self.name),
+            Kind::File | Kind::Folder => format!("{} ", file_link(&self.name)),
             _ => format!("/{} ", self.name),
         }
     }
@@ -73,8 +105,239 @@ impl Entry {
             Kind::Rex => Icon::Text("›".into(), 4),
             Kind::Command => Icon::Text("/".into(), 8),
             Kind::Skill => Icon::Text("$".into(), 8),
+            Kind::File | Kind::Folder => Icon::Text("@".into(), 8),
         }
     }
+}
+
+/// A path as T3's composer puts it in a message (serializeComposerFileLink): a Markdown link
+/// named for the file, to the path with what Markdown would misread encoded.
+fn file_link(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let mut label = String::new();
+    for c in name.chars() {
+        match c {
+            '[' => label.push_str("&#91;"),
+            ']' => label.push_str("&#93;"),
+            '\\' | '*' | '_' | '~' | '&' | '`' | '<' => {
+                label.push('\\');
+                label.push(c);
+            }
+            c => label.push(c),
+        }
+    }
+    // encodeURI's set, less what T3 encodes after it: ( ) & # ?
+    let mut to = String::new();
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => to.push(b as char),
+            b';' | b',' | b'/' | b':' | b'@' | b'=' | b'+' | b'$' | b'-' | b'_' | b'.' | b'!'
+            | b'~' | b'*' | b'\'' => to.push(b as char),
+            _ => to.push_str(&format!("%{b:02X}")),
+        }
+    }
+    let dot = if needs_dot(path) { "./" } else { "" };
+    format!("[{label}]({dot}{to})")
+}
+
+const EXTENSIONLESS_FILE_NAMES: &[&str] = &[
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "Dockerfile",
+    "Containerfile",
+    "Justfile",
+    "justfile",
+    "Rakefile",
+    "Gemfile",
+    "Procfile",
+    "Brewfile",
+    "Caddyfile",
+    "Vagrantfile",
+    "Jenkinsfile",
+    "Podfile",
+    "Fastfile",
+    "BUILD",
+    "WORKSPACE",
+    "LICENSE",
+    "LICENCE",
+    "COPYING",
+    "NOTICE",
+    "AUTHORS",
+    "CONTRIBUTORS",
+    "CHANGELOG",
+    "README",
+    "CODEOWNERS",
+];
+
+fn is_word_or_mark(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+}
+
+fn is_path_char(c: char, allow_at: bool) -> bool {
+    is_word_or_mark(c)
+        || matches!(c, '.' | '_' | '$' | '+' | '(' | ')' | '[' | ']' | '-')
+        || (allow_at && c == '@')
+}
+
+fn is_path_segment(s: &str, allow_at: bool) -> bool {
+    !s.is_empty()
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+        && s.chars().all(|c| c == ' ' || is_path_char(c, allow_at))
+}
+
+fn strip_position_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() || i == 0 {
+        return s;
+    }
+    match bytes[i - 1] {
+        b':' => {
+            let single = &s[..i - 1];
+            let mut j = i - 1;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if j < i - 1 && j > 0 && bytes[j - 1] == b':' {
+                &s[..j - 1]
+            } else {
+                single
+            }
+        }
+        b'-' => {
+            let mut j = i - 1;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if j < i - 1 && j > 0 && bytes[j - 1] == b':' {
+                &s[..j - 1]
+            } else {
+                s
+            }
+        }
+        _ => s,
+    }
+}
+
+fn is_relative_file_path(authored: &str) -> bool {
+    let Some((prefix, last)) = authored.rsplit_once('/') else {
+        return false;
+    };
+    prefix.split('/').all(|seg| is_path_segment(seg, true))
+        && (last.is_empty() || is_path_segment(strip_position_suffix(last), true))
+}
+
+fn is_relative_file_name(base: &str) -> bool {
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    is_path_segment(stem, false)
+        && !ext.is_empty()
+        && ext
+            .chars()
+            .all(|c| is_word_or_mark(c) || matches!(c, '_' | '-'))
+}
+
+fn recognizes_relative(authored: &str) -> bool {
+    let base = strip_position_suffix(authored);
+    if base
+        .split(['/', '\\'])
+        .any(|seg| seg == "…" || (seg.len() >= 3 && seg.bytes().all(|b| b == b'.')))
+    {
+        return false;
+    }
+    if base.starts_with("~/") || base.starts_with("./") || base.starts_with("../") {
+        return true;
+    }
+    if EXTENSIONLESS_FILE_NAMES.contains(&base) {
+        return true;
+    }
+    is_relative_file_path(authored) || is_relative_file_name(base)
+}
+
+fn recognizes_relative_link(path: &str) -> bool {
+    recognizes_relative(path)
+        || (path.contains('\\') && recognizes_relative(&path.replace('\\', "/")))
+}
+
+/// Whether T3 needs `./` before `path` so `parseMarkdownFileLink` parses the encoded link as
+/// a workspace file rather than a scheme or plain word (T3's `needsDotSlashPrefix`).
+fn needs_dot(path: &str) -> bool {
+    let rooted = path.starts_with(['/', '\\'])
+        || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && matches!(path.as_bytes().get(1..3), Some(b":\\" | b":/")));
+    if path.is_empty() || rooted {
+        return false;
+    }
+    let scheme = path.split_once(':').is_some_and(|(s, _)| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    });
+    if scheme {
+        return true;
+    }
+    !recognizes_relative_link(path)
+}
+
+/// `$5`, `$9.99` and `$10k` are money, not skills (T3's isCurrencyAmountQuery).
+fn is_amount(word: &str) -> bool {
+    let w = word.strip_prefix('.').unwrap_or(word);
+    let Some(rest) = w.strip_prefix(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || ",._".contains(c));
+    let rest = rest
+        .strip_prefix(|c: char| "kKmMbBtT".contains(c))
+        .or_else(|| {
+            let exp = rest.strip_prefix(['e', 'E'])?;
+            let after = exp.trim_start_matches(|c: char| c.is_ascii_digit());
+            (after.len() < exp.len()).then_some(after)
+        })
+        .unwrap_or(rest);
+    rest.chars().all(|c| ".,;:!?)".contains(c))
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What `@` last found: the folder and words it searched for, the paths, and a count that
+/// goes up with each answer.
+#[derive(Default)]
+struct Found {
+    key: (String, String),
+    paths: Vec<(String, Kind)>,
+    count: u64,
+}
+
+/// The paths in a `projects.searchEntries` answer, in its order.
+fn paths(answer: &Value) -> Vec<(String, Kind)> {
+    answer["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let path = e["path"].as_str().filter(|p| !p.is_empty())?;
+            let kind = if e["kind"] == "directory" {
+                Kind::Folder
+            } else {
+                Kind::File
+            };
+            Some((path.to_string(), kind))
+        })
+        .collect()
 }
 
 /// tr3x's commands, as compose runs them: actions.rs's, less those the thread's machine is too
@@ -338,6 +601,7 @@ pub fn rank(entries: &[Entry], query: &str) -> Vec<usize> {
                 Kind::Rex => 0,
                 Kind::Command => 1,
                 Kind::Skill => 2,
+                Kind::File | Kind::Folder => 3,
             };
             Some((rank_of(e, &query)?, kind, e.name.to_lowercase(), i))
         })
@@ -368,22 +632,30 @@ pub fn rank_inline(entries: &[Entry], query: &str) -> Vec<usize> {
     hits.into_iter().map(|(.., i)| i).collect()
 }
 
-/// The `/word` the cursor is in: where its `/` is and the word after it. At the start of the
-/// input or after a space; a word with another `/` in it is a path.
-fn query(editor: &Editor) -> Option<(usize, String)> {
+/// The `/word`, `$word` or `@word` the cursor is in: where it starts, its first character and
+/// the word after that. At the start of the input or after a space; a `/word` with another `/`
+/// in it is a path, and a `$word` that's an amount is money.
+fn query(editor: &Editor) -> Option<(usize, char, String)> {
     let text = &editor.text;
     let cursor = editor.cursor.min(text.len());
     let start = text[..cursor]
         .iter()
         .rposition(|c| c.is_whitespace())
         .map_or(0, |i| i + 1);
-    if text.get(start) != Some(&'/') || cursor == start {
+    if cursor == start {
         return None;
     }
+    let mark = text[start];
     let end = start + word_end(&text[start..]);
     let word: String = text[start + 1..end].iter().collect();
-    // Mid-message, a lone `/` is just a slash.
-    (!word.contains('/') && (start == 0 || !word.is_empty())).then_some((start, word))
+    let menu = match mark {
+        // Mid-message, a lone `/` is just a slash.
+        '/' => !word.contains('/') && (start == 0 || !word.is_empty()),
+        '$' => !is_amount(&word),
+        '@' => true,
+        _ => false,
+    };
+    menu.then_some((start, mark, word))
 }
 
 fn word_end(text: &[char]) -> usize {
@@ -405,8 +677,9 @@ pub enum Key {
 pub struct Slash {
     entries: Vec<Entry>,
     menu: Menu,
-    /// Where the `/word` starts and the word the menu was ranked for; `None` while closed.
-    open: Option<(usize, String)>,
+    /// Where the `/word` starts, its first character and the word the menu was ranked for;
+    /// `None` while closed.
+    open: Option<(usize, char, String)>,
     /// The input Esc closed the menu on. It stays closed until the input changes.
     closed_on: Option<String>,
     /// The input right after a completion, and the hint shown while it's unchanged.
@@ -417,11 +690,85 @@ pub struct Slash {
     roots: Arc<Mutex<HashMap<String, String>>>,
     /// Whether tr3x's own commands are listed: not before there's a thread to run them on.
     no_rex: bool,
+    /// The machine `@` asks for paths, and what to call when it answers, so the pane draws.
+    /// Without one, `@` lists nothing.
+    searcher: Option<(Arc<Env>, Wake)>,
+    found: Arc<Mutex<Found>>,
+    /// The search under way or done for the `@word` open, by folder and words.
+    searching: Option<((String, String), tokio::task::AbortHandle)>,
+    /// The `found.count` the menu shows.
+    shown: u64,
+    /// The folder the currently open `@` menu was built for.
+    at_cwd: Option<String>,
+    /// Incremented when searches stop or the client changes so cancelled tasks don't write.
+    search_seq: Arc<AtomicU64>,
 }
 
 impl Slash {
     pub fn new() -> Slash {
         Slash::default()
+    }
+
+    /// Lets `@` search `client` for paths, and calls `wake` with each answer.
+    pub fn search_with(&mut self, client: Arc<Env>, wake: impl Fn() + Send + Sync + 'static) {
+        self.searcher = Some((client, Arc::new(wake)));
+    }
+
+    /// Another machine to search, as before.
+    pub fn set_client(&mut self, client: Arc<Env>) {
+        if let Some((c, _)) = self.searcher.as_mut() {
+            *c = client;
+        }
+        self.stop_search();
+        if let Ok(mut found) = self.found.lock() {
+            found.key = (String::new(), String::new());
+            found.paths.clear();
+            found.count += 1;
+        }
+    }
+
+    fn stop_search(&mut self) {
+        self.search_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, task)) = self.searching.take() {
+            task.abort();
+        }
+    }
+
+    /// Asks for the paths `query` matches under `cwd`, once typing rests, unless that's
+    /// already asked.
+    fn search(&mut self, cwd: &str, query: &str) {
+        let key = (cwd.to_string(), query.to_string());
+        if self.searching.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        self.stop_search();
+        let Some((client, wake)) = self.searcher.clone() else {
+            return;
+        };
+        let found = self.found.clone();
+        let search_seq = self.search_seq.clone();
+        let seq = search_seq.load(Ordering::Relaxed);
+        let asked = key.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(SEARCH_WAIT).await;
+            let payload = json!({"cwd": asked.0, "query": asked.1, "limit": SEARCH_LIMIT});
+            // A machine that can't search, or won't let this one read its files, lists none.
+            let paths = client
+                .call("projects.searchEntries", payload)
+                .await
+                .map(|v| paths(&v))
+                .unwrap_or_default();
+            if seq == search_seq.load(Ordering::Relaxed)
+                && let Ok(mut found) = found.lock()
+            {
+                found.key = asked;
+                found.paths = paths;
+                found.count += 1;
+                drop(found);
+                wake();
+            }
+        });
+        self.searching = Some((key, task.abort_handle()));
     }
 
     /// Fills the project roots from a snapshot of the machine's whole shell, for a pane with no
@@ -468,11 +815,12 @@ impl Slash {
         }
     }
 
-    /// Mid-message, a word no skill matches isn't a menu: it's likely a path.
+    /// Mid-message, a word no skill matches isn't a menu: it's likely a path. Nor is a `$` or
+    /// `@` that lists nothing.
     pub fn is_open(&self) -> bool {
         self.open
             .as_ref()
-            .is_some_and(|(at, _)| *at == 0 || !self.menu.items.is_empty())
+            .is_some_and(|(at, mark, _)| (*at == 0 && *mark == '/') || !self.menu.items.is_empty())
     }
 
     /// The rows the menu draws in while it's open.
@@ -507,31 +855,72 @@ impl Slash {
         let q = query(editor).filter(|_| self.closed_on.is_none());
         let Some(q) = q else {
             self.open = None;
+            self.at_cwd = None;
+            self.stop_search();
             return;
         };
-        if self.open.as_ref() == Some(&q) {
-            return;
-        }
-        if self.open.as_ref().is_none_or(|(at, _)| *at != q.0) {
+        let ranked = if q.1 == '@' {
             let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
-            self.entries = match (config, thread) {
-                (Some(c), Some(t)) => entries(c, t, &roots, caps),
-                _ => entries(&Value::Null, &Value::Null, &roots, caps),
-            };
-            if self.no_rex {
-                self.entries.retain(|e| e.kind != Kind::Rex);
+            let cwd = thread.and_then(|t| cwd(t, &roots)).map(str::to_string);
+            let words: String = q.2.trim().chars().take(256).collect();
+            if let Some(cwd) = &cwd {
+                self.search(cwd, &words);
+            } else {
+                self.stop_search();
             }
-        }
-        let ranked = if q.0 == 0 {
-            rank(&self.entries, &q.1)
+            let Ok(found) = self.found.lock() else {
+                return;
+            };
+            if self.open.as_ref() == Some(&q) && self.at_cwd == cwd && self.shown == found.count {
+                return;
+            }
+            self.at_cwd = cwd.clone();
+            self.shown = found.count;
+            // Require both folder and query to match so stale results are never listed or picked.
+            self.entries = match &cwd {
+                Some(cwd) if found.key.0 == *cwd && found.key.1 == words => found
+                    .paths
+                    .iter()
+                    .map(|(p, kind)| Entry::path(p, *kind))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            drop(found);
+            (0..self.entries.len()).collect()
         } else {
-            rank_inline(&self.entries, &q.1)
+            self.at_cwd = None;
+            if self.open.as_ref() == Some(&q) {
+                return;
+            }
+            self.stop_search();
+            if self
+                .open
+                .as_ref()
+                .is_none_or(|(at, mark, _)| (*at, *mark) != (q.0, q.1))
+            {
+                let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
+                self.entries = match (config, thread) {
+                    (Some(c), Some(t)) => entries(c, t, &roots, caps),
+                    _ => entries(&Value::Null, &Value::Null, &roots, caps),
+                };
+                if self.no_rex {
+                    self.entries.retain(|e| e.kind != Kind::Rex);
+                }
+                if q.1 == '$' {
+                    self.entries.retain(|e| e.kind == Kind::Skill);
+                }
+            }
+            if q.0 == 0 || (q.1 == '$' && q.2.is_empty()) {
+                rank(&self.entries, &q.2)
+            } else {
+                rank_inline(&self.entries, &q.2)
+            }
         };
         let items = ranked
             .into_iter()
             .map(|i| {
                 let e = &self.entries[i];
-                let mut item = Item::new(i.to_string(), e.name.clone());
+                let mut item = Item::new(i.to_string(), e.label());
                 item.detail = e.description.clone();
                 item.icon = Some(e.mark());
                 item
@@ -551,7 +940,7 @@ impl Slash {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
-        let start = self.open.as_ref().map_or(0, |(at, _)| *at);
+        let start = self.open.as_ref().map_or(0, |(at, ..)| *at);
         let end = start + word_end(&editor.text[start..]);
         let mut insert: Vec<char> = entry.insert().chars().collect();
         // Don't double the space that's already there.
@@ -654,19 +1043,12 @@ impl Slash {
         self.hint.as_ref().map(|(_, h)| h.as_str())
     }
 
-    /// Draws the menu next to the input's rows `top..=bottom` (1-based) in a pane `rows` tall:
-    /// above when it fits there, else below, else wherever there's more room. `left` and
-    /// `width` are the column.
-    pub fn draw(
-        &mut self,
-        painter: &mut Painter,
-        (top, bottom): (usize, usize),
-        rows: usize,
-        left: usize,
-        width: usize,
-    ) -> String {
+    /// The screen rows (1-based) `draw` puts the menu on, next to the input's rows
+    /// `top..=bottom` in a pane `rows` tall: above when it fits there, else below, else
+    /// wherever there's more room. Empty while it's closed.
+    pub fn covers(&self, (top, bottom): (usize, usize), rows: usize) -> std::ops::Range<usize> {
         if !self.is_open() || self.menu.items.is_empty() {
-            return String::new();
+            return 0..0;
         }
         let want = self.menu.items.len().min(ROWS);
         let (above, below) = (top.saturating_sub(1), rows.saturating_sub(bottom));
@@ -679,6 +1061,20 @@ impl Slash {
         } else {
             (bottom + 1, below)
         };
+        first..first + height
+    }
+
+    /// Draws the menu on the rows `covers` gives. `left` and `width` are the column.
+    pub fn draw(
+        &mut self,
+        painter: &mut Painter,
+        input: (usize, usize),
+        rows: usize,
+        left: usize,
+        width: usize,
+    ) -> String {
+        let covered = self.covers(input, rows);
+        let (first, height) = (covered.start, covered.len());
         if height == 0 {
             return String::new();
         }
@@ -920,6 +1316,246 @@ mod tests {
         s.key(&mut ed, press(KeyCode::Tab));
         assert_eq!(ed.string(), "use $pdf then reply");
         assert_eq!(ed.cursor, 9);
+    }
+
+    #[test]
+    fn dollar_lists_skills_anywhere_but_not_money() {
+        let (config, thread) = (config(), thread(None));
+        let mut s = Slash::default();
+        for text in ["$", "$pd", "run $pd", "run $"] {
+            s.sync(&typed(text), Some(&config), Some(&thread), &Value::Null);
+            assert!(s.is_open(), "{text}");
+            assert!(s.entries.iter().all(|e| e.kind == Kind::Skill), "{text}");
+        }
+        let mut ed = typed("run $pd now");
+        ed.cursor = 7;
+        s.sync(&ed, Some(&config), Some(&thread), &Value::Null);
+        s.key(&mut ed, press(KeyCode::Enter));
+        assert_eq!(ed.string(), "run $pdf now");
+        // Enter on a whole skill sends it.
+        let mut ed = typed("$pdf");
+        s.sync(&ed, Some(&config), Some(&thread), &Value::Null);
+        assert!(matches!(s.key(&mut ed, press(KeyCode::Enter)), Key::Send));
+        for text in ["costs $5", "$9.99", "$10k.", "($5)", "$1e6", "$zzz"] {
+            s.sync(&typed(text), Some(&config), Some(&thread), &Value::Null);
+            assert!(!s.is_open(), "{text}");
+        }
+    }
+
+    #[test]
+    fn money() {
+        for w in ["5", "9.99", "10k", "10k.", "1,000", "1e6", ".5", "5)"] {
+            assert!(is_amount(w), "{w}");
+        }
+        for w in ["", "pdf", "1password", "1e", "5x", "k5"] {
+            assert!(!is_amount(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn at_lists_what_t3_found_and_puts_in_a_link() {
+        let (config, here) = (config(), thread(Some("/repo")));
+        let mut s = Slash::default();
+        let mut ed = typed("look at @ma");
+        s.sync(&ed, Some(&config), Some(&here), &Value::Null);
+        // Nothing found yet: no menu.
+        assert!(!s.is_open());
+        let answer = json!({"entries": [
+            {"path": "src/main.rs", "kind": "file"},
+            {"path": "docs", "kind": "directory"},
+            {"path": ""},
+        ], "truncated": false});
+        {
+            let mut found = s.found.lock().unwrap();
+            found.key = ("/repo".into(), "ma".into());
+            found.paths = paths(&answer);
+            found.count += 1;
+        }
+        s.sync(&ed, Some(&config), Some(&here), &Value::Null);
+        assert!(s.is_open());
+        let labels: Vec<(&str, &str)> = s
+            .menu
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.detail.as_str()))
+            .collect();
+        assert_eq!(labels, [("main.rs", "src"), ("docs/", "")]);
+        s.key(&mut ed, press(KeyCode::Tab));
+        assert_eq!(ed.string(), "look at [main.rs](src/main.rs) ");
+        // Another folder's answer isn't this thread's.
+        let other = thread(Some("/elsewhere"));
+        s.sync(&typed("@ma"), Some(&config), Some(&other), &Value::Null);
+        assert!(!s.is_open());
+    }
+
+    #[test]
+    fn links_paths_as_t3_does() {
+        assert_eq!(file_link("README.md"), "[README.md](README.md)");
+        assert_eq!(
+            file_link("docs/My File (draft).md"),
+            "[My File (draft).md](docs/My%20File%20%28draft%29.md)"
+        );
+        assert_eq!(
+            file_link("@scope/package.json"),
+            "[package.json](@scope/package.json)"
+        );
+        assert_eq!(
+            file_link("reports:final.md"),
+            "[reports:final.md](./reports:final.md)"
+        );
+        assert_eq!(file_link("src"), "[src](./src)");
+        assert_eq!(
+            file_link("a/[x]_y.md"),
+            "[&#91;x&#93;\\_y.md](a/%5Bx%5D_y.md)"
+        );
+        assert_eq!(file_link("a/é#1?.md"), "[é#1?.md](./a/%C3%A9%231%3F.md)");
+        assert_eq!(file_link("src/a&b.md"), "[a\\&b.md](./src/a%26b.md)");
+        assert_eq!(file_link("src/a{b}.md"), "[a{b}.md](./src/a%7Bb%7D.md)");
+        assert_eq!(file_link("src/a,b.md"), "[a,b.md](./src/a,b.md)");
+        assert_eq!(file_link("1:/x.md"), "[x.md](./1:/x.md)");
+        assert_eq!(file_link("C:/x.md"), "[x.md](C:/x.md)");
+        assert_eq!(file_link("Makefile"), "[Makefile](Makefile)");
+        assert_eq!(file_link("./src/a&b.md"), "[a\\&b.md](./src/a%26b.md)");
+        assert_eq!(file_link("a/.../b.md"), "[b.md](./a/.../b.md)");
+    }
+
+    fn dummy_env(id: &str) -> Arc<Env> {
+        let machine = t3client::store::Machine {
+            id: id.into(),
+            label: id.to_uppercase(),
+            alias: None,
+            origins: vec!["http://127.0.0.1:9".into()],
+            ssh: None,
+            rex: None,
+            via: t3client::store::Via::Link,
+            version: String::new(),
+        };
+        Arc::new(Env::new(
+            t3client::store::Store::new("/nonexistent"),
+            machine,
+        ))
+    }
+
+    #[tokio::test]
+    async fn at_ignores_stale_results_and_folder_or_client_switches() {
+        let (config, here) = (config(), thread(Some("/repo")));
+        let mut s = Slash::default();
+        s.search_with(dummy_env("a"), || {});
+
+        let answer = json!({"entries": [
+            {"path": "src/main.rs", "kind": "file"},
+        ], "truncated": false});
+        {
+            let mut found = s.found.lock().unwrap();
+            found.key = ("/repo".into(), "ma".into());
+            found.paths = paths(&answer);
+            found.count += 1;
+        }
+        s.sync(&typed("@ma"), Some(&config), Some(&here), &Value::Null);
+        assert!(s.is_open());
+
+        // Stale "ma" results must neither list nor be picked for another query.
+        let mut ed = typed("cc @alice");
+        s.sync(&ed, Some(&config), Some(&here), &Value::Null);
+        assert!(!s.is_open());
+        assert!(matches!(s.key(&mut ed, press(KeyCode::Enter)), Key::Pass));
+        assert_eq!(ed.string(), "cc @alice");
+
+        // Bare "@" must not reopen with the previous "ma" list.
+        s.sync(&typed("@"), Some(&config), Some(&here), &Value::Null);
+        assert!(!s.is_open());
+
+        // Switching folder (to another folder or one with no cwd) closes the open menu even
+        // when the editor text didn't change.
+        s.sync(&typed("@ma"), Some(&config), Some(&here), &Value::Null);
+        assert!(s.is_open());
+        s.sync(
+            &typed("@ma"),
+            Some(&config),
+            Some(&thread(Some("/elsewhere"))),
+            &Value::Null,
+        );
+        assert!(!s.is_open());
+
+        s.sync(&typed("@ma"), Some(&config), Some(&here), &Value::Null);
+        assert!(s.is_open());
+        s.sync(
+            &typed("@ma"),
+            Some(&config),
+            Some(&thread(None)),
+            &Value::Null,
+        );
+        assert!(!s.is_open());
+
+        // Switching machine clears cached results even if the folder path is the same.
+        s.sync(&typed("@ma"), Some(&config), Some(&here), &Value::Null);
+        assert!(s.is_open());
+        s.set_client(dummy_env("b"));
+        s.sync(&typed("@ma"), Some(&config), Some(&here), &Value::Null);
+        assert!(!s.is_open());
+    }
+
+    #[test]
+    fn dollar_mid_message_ignores_env_vars_and_descriptions() {
+        let mut config = config();
+        config["providers"][0]["skills"] = json!([
+            {
+                "name": "pdf",
+                "description": "Inspect file path and home dir",
+                "scope": "user",
+                "enabled": true
+            },
+            {
+                "name": "lint",
+                "description": "Run linter",
+                "scope": "project",
+                "enabled": true
+            }
+        ]);
+        let thread = thread(None);
+        let mut s = Slash::default();
+
+        for text in ["echo $USER", "echo $PATH", "echo $HOME"] {
+            let mut ed = typed(text);
+            s.sync(&ed, Some(&config), Some(&thread), &Value::Null);
+            assert!(!s.is_open(), "{text}");
+            assert!(
+                matches!(s.key(&mut ed, press(KeyCode::Enter)), Key::Pass),
+                "{text}"
+            );
+            assert_eq!(ed.string(), text);
+        }
+
+        // Bare mid-message "$" still lists every skill.
+        s.sync(&typed("run $"), Some(&config), Some(&thread), &Value::Null);
+        assert!(s.is_open());
+        assert_eq!(s.menu.items.len(), 2);
+
+        // Typing a skill prefix mid-message still completes.
+        let mut ed = typed("run $pd");
+        s.sync(&ed, Some(&config), Some(&thread), &Value::Null);
+        assert!(s.is_open());
+        s.key(&mut ed, press(KeyCode::Enter));
+        assert_eq!(ed.string(), "run $pdf ");
+
+        for text in ["costs $5)", "costs $5,"] {
+            s.sync(&typed(text), Some(&config), Some(&thread), &Value::Null);
+            assert!(!s.is_open(), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_menu_covers_below_input_box() {
+        let mut config = config();
+        config["providers"][0]["skills"] = json!([
+            {"name": "pdf", "description": "Read PDFs", "enabled": true},
+            {"name": "lint", "description": "Run linter", "enabled": true}
+        ]);
+        let thread = thread(None);
+        let mut s = Slash::default();
+        s.sync(&typed("$"), Some(&config), Some(&thread), &Value::Null);
+        assert_eq!(s.menu.items.len(), 2);
+        assert_eq!(s.covers((1, 6), 30), 7..9);
     }
 
     #[test]

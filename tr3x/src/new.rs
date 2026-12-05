@@ -71,6 +71,8 @@ enum Loaded {
     Switched(u64, Result<(Arc<Env>, Value, ShellState), String>),
     /// A picture made ready to send.
     Picture(picture::Ready),
+    /// Paths for an `@word` came back: the menu shows them on the next draw.
+    Found,
 }
 
 struct NewThread {
@@ -557,6 +559,11 @@ impl NewThread {
         tx: mpsc::UnboundedSender<Loaded>,
         (cols, rows): (usize, usize),
     ) -> NewThread {
+        let mut slash = Slash::for_new(&[]);
+        let found = tx.clone();
+        slash.search_with(client.clone(), move || {
+            let _ = found.send(Loaded::Found);
+        });
         NewThread {
             client,
             selection: 0,
@@ -578,7 +585,7 @@ impl NewThread {
             logos: HashMap::new(),
             editor: Editor::default(),
             escape: Escape::default(),
-            slash: Slash::for_new(&[]),
+            slash,
             focus: None,
             menu: None,
             folder: None,
@@ -652,6 +659,7 @@ impl NewThread {
         match result {
             Ok((env, config, shell)) => {
                 self.note = None;
+                self.slash.set_client(env.clone());
                 self.client = env;
                 self.load(config, &shell);
             }
@@ -917,6 +925,17 @@ return {{}}"#,
         }
     }
 
+    fn slash_thread(&self) -> Value {
+        let mut thread = json!({
+            "modelSelection": {"instanceId": self.settings.instance},
+            "projectId": self.project,
+        });
+        if let Mode::Existing(path) = &self.mode {
+            thread["worktreePath"] = json!(path);
+        }
+        thread
+    }
+
     fn report_folder(&mut self) {
         let Some(dir) = self.start_folder() else {
             return;
@@ -1051,35 +1070,40 @@ return {{}}"#,
             lines.push(String::new());
             lines.push(format!("{pad}{BLUE}●{RESET} {DIM}Starting…{RESET}"));
         }
-        let mut text = String::from("\x1b[?2026h\x1b[H\x1b[2J");
-        text.push_str(Painter::clear());
-        for (i, line) in lines.iter().take(self.rows).enumerate() {
-            text.push_str(&format!("\x1b[{};1H{line}", i + 1));
-        }
-        if let Some((r, c)) = folder_cursor {
-            text.push_str(&format!("\x1b[{r};{c}H\x1b[?25h"));
-        } else if self.menu.is_none() && self.focus.is_none() {
-            let below = usize::from(pictures.is_some());
-            let (r, c) = (first_body + below + cursor.0 + 1, left + 3 + cursor.1);
-            // Under the box, over the chips: above it there's only the border.
-            let thread = json!({
-                "modelSelection": {"instanceId": self.settings.instance},
-                "projectId": self.project,
-            });
+        let typing = folder_cursor.is_none() && self.menu.is_none() && self.focus.is_none();
+        // Under the box, over the chips: above it there's only the border.
+        let bottom = first_body + body.len() + 1;
+        let covered = if typing {
+            let thread = self.slash_thread();
             self.slash.sync(
                 &self.editor,
                 Some(&self.config),
                 Some(&thread),
                 &Value::Null,
             );
-            let bottom = first_body + body.len() + 1;
-            text.push_str(&self.slash.draw(
-                &mut self.painter,
-                (bottom, bottom),
-                self.rows,
-                left,
-                width,
-            ));
+            self.slash.covers((1, bottom), self.rows)
+        } else {
+            0..0
+        };
+        let mut text = String::from("\x1b[?2026h\x1b[H\x1b[2J");
+        text.push_str(Painter::clear());
+        // The menu's rows leave out what it covers: clearing a row takes its text but not a
+        // picture on it, such as the model chip's logo.
+        for (i, line) in lines.iter().take(self.rows).enumerate() {
+            if !covered.contains(&(i + 1)) {
+                text.push_str(&format!("\x1b[{};1H{line}", i + 1));
+            }
+        }
+        if let Some((r, c)) = folder_cursor {
+            text.push_str(&format!("\x1b[{r};{c}H\x1b[?25h"));
+        } else if typing {
+            let below = usize::from(pictures.is_some());
+            let (r, c) = (first_body + below + cursor.0 + 1, left + 3 + cursor.1);
+            text.push_str(
+                &self
+                    .slash
+                    .draw(&mut self.painter, (1, bottom), self.rows, left, width),
+            );
             let hint_room = inner.saturating_sub(cursor.1 + 1);
             if let Some(hint) = self.slash.hint().filter(|_| hint_room >= 4) {
                 text.push_str(&format!(
@@ -1847,6 +1871,7 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
                     Loaded::Picture(ready) => if let Some(why) = ui.images.ready(ready) {
                         ui.note = Some((why, true));
                     },
+                    Loaded::Found => {}
                 },
             }
             ui.draw();
@@ -2177,5 +2202,18 @@ mod tests {
         let first = pick(&mut ui, "b");
         assert!(ui.select("b").is_none());
         assert_eq!(ui.selection, first);
+    }
+
+    #[test]
+    fn new_thread_slash_uses_picked_existing_worktree() {
+        let mut ui = two_projects();
+        ui.mode = Mode::Existing("/repo-wt/feat".into());
+        assert_eq!(ui.slash_thread()["worktreePath"], "/repo-wt/feat");
+
+        ui.mode = Mode::Local;
+        assert!(ui.slash_thread().get("worktreePath").is_none());
+
+        ui.mode = Mode::New;
+        assert!(ui.slash_thread().get("worktreePath").is_none());
     }
 }
