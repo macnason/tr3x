@@ -16,7 +16,7 @@ keep running while every client is closed.
 
 ## Make a machine the host
 
-Run the installer on it (T3 must be running there; on Linux, `t3 service install` keeps it up):
+Run the installer on it (T3 must be running there; `t3 up` keeps it up without the app):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/macnason/tr3x/master/install.sh | sh
@@ -52,6 +52,39 @@ to run there). Their threads join the host's session, labelled with the machine'
 
 A machine that stays a client must not run tr3x: a second install gives it a session of its
 own, and its threads show twice, under **This Mac** and under the host.
+
+## App or headless
+
+tr3x works the same with either. It talks to T3's server, not its window.
+
+| | Runs T3 | Agents stop when |
+| --- | --- | --- |
+| **The app** | T3 Code's own server, while it's open | you quit the app |
+| **Headless** | `t3 up`: a background service (launchd or systemd) | the machine sleeps or shuts down |
+
+Both keep their data in `~/.t3`, so run one at a time. To use the app when you're at the Mac
+and the service the rest of the time, run this on a Mac. It stops the service while T3 Code is
+open and starts it again once you quit:
+
+```sh
+#!/bin/sh
+# t3-switch: T3 Code app while it's open, the background service otherwise.
+label=com.t3tools.t3code.service
+domain="gui/$(id -u)"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+while :; do
+  if pgrep -qf '/T3 Code[^/]*\.app/Contents/MacOS/'; then
+    launchctl print "$domain/$label" >/dev/null 2>&1 && launchctl bootout "$domain/$label"
+  else
+    launchctl print "$domain/$label" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$plist"
+  fi
+  sleep 5
+done
+```
+
+Run `t3 up` once first so the service's plist exists. Keep the script running with a LaunchAgent
+of your own (`RunAtLoad` and `KeepAlive`). tr3x reconnects on its own after each switch, and the
+threads carry on.
 
 ## Pictures from another device
 
