@@ -409,7 +409,32 @@ rex.action{
   run = function(ctx) tr3x({}, { "reopen", "--client", ctx.client_id }) end,
 }
 
--- Six keys, for what you reach for from anywhere (⌃⌘T is bound with Fit to This Device).
+-- One of the thread's links or HTML previews, or an address typed in, in terminal-browser on
+-- the right of the thread's window. Rex opens a clicked link on the device it's clicked on and
+-- doesn't tell tr3x, so this is how a link gets to the pane.
+rex.action{
+  name = "t3_browse",
+  title = "Open in Browser Pane…",
+  category = "T3 Code",
+  keywords = "t3 browser web link url preview html embed localhost",
+  run = function(ctx)
+    if not ctx.block_id then error(NO_THREAD, 0) end
+    local old_rex = "Update Rex to pick a link; Reply's /browse takes one"
+    if not native() then error(old_rex, 0) end
+    local pick, why = rex.ui.pick{ title = "Open in Browser Pane", allow_other = true,
+      placeholder = "Filter links, or type an address", confirm = "Open",
+      items = items({ "links", "--block", ctx.block_id }) }
+    if pick == nil then
+      if unasked(why) then error(old_rex, 0) end
+      return
+    end
+    if type(pick) == "table" then pick = pick.text end
+    pick = trim(pick or "")
+    if pick ~= "" then tr3x(ctx, { "browse" }, { "--", pick }) end
+  end,
+}
+
+-- Keys for what you reach for from anywhere (⌃⌘T is bound with Fit to This Device).
 -- Everything else is in the palette under T3 Code and in Reply's `/` commands; bind any of it
 -- yourself in init.lua.
 rex.bind("ctrl+cmd+i", "t3_inbox")
@@ -418,6 +443,7 @@ rex.bind("ctrl+cmd+o", "t3_project")
 rex.bind("ctrl+cmd+a", "t3_answer")
 rex.bind("ctrl+cmd+[", "t3_parent")
 rex.bind("ctrl+cmd+]", "t3_child")
+rex.bind("ctrl+cmd+b", "t3_browse")
 
 -- The client that ran an action, from the server's list: its principal says where it is.
 local function caller(ctx)

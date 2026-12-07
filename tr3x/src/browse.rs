@@ -1,0 +1,548 @@
+//! A browser beside the thread: terminal-browser (terminal-browser.com), a real Chromium drawn
+//! with the kitty graphics protocol, in a pane split off the right of the thread's window.
+//!
+//! Rex opens a link someone clicks on the device they click it on, and doesn't tell tr3x, so a
+//! click can't be routed here. Open in Browser Pane… (⌃⌘B) and Reply's `/browse` do it instead:
+//! they list the thread's links and HTML previews, newest first, and open the one picked. The
+//! pane runs on the machine Rex's server runs on, so `localhost` is that machine's, and every
+//! device looking at the session sees and drives the same page.
+//!
+//! One browser per window: a second link opens as a tab in the browser already there.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use t3client::projection::ThreadState;
+use t3client::transcript::{self, BlockKind};
+
+use crate::rex::{Rex, lua_str};
+use crate::t3;
+
+/// The pane's block label, which finds it again.
+const LABEL: &str = "Browser";
+/// The thread's share of the window beside the browser.
+const RATIO: f64 = 0.42;
+/// How many links the picker lists.
+const MOST: usize = 40;
+/// How long terminal-browser and `ps` get to answer.
+const WAIT: Duration = Duration::from_secs(10);
+/// How long finding the browser in a pane and opening a tab take in all, inside the 20 s the
+/// palette gives an action.
+const DEADLINE: Duration = Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+pub const INSTALL: &str = "brew install terminal-browser";
+#[cfg(not(target_os = "macos"))]
+pub const INSTALL: &str = "curl -fsSL https://terminal-browser.sh/install | bash";
+
+/// terminal-browser on PATH, else where its installer or Homebrew puts it.
+pub fn program() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin")))
+        .chain([
+            "/opt/homebrew/bin".into(),
+            "/usr/local/bin".into(),
+            "/home/linuxbrew/.linuxbrew/bin".into(),
+        ])
+        .map(|d| d.join("terminal-browser"))
+        .find(|p| p.is_file())
+}
+
+/// The http(s) URLs in `text`, in order, without trailing punctuation.
+fn urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = ["https://", "http://"]
+        .iter()
+        .filter_map(|s| rest.find(s))
+        .min()
+    {
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || "<>\"'`|)]".contains(c))
+            .unwrap_or(tail.len());
+        let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+        if url
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty())
+        {
+            out.push(url.to_string());
+        }
+        rest = &tail[end.max(1)..];
+    }
+    out
+}
+
+/// A link's title in the picker: the address without its scheme.
+fn short(url: &str) -> String {
+    let bare = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let mut s: String = bare.chars().take(80).collect();
+    if bare.chars().count() > 80 {
+        s.push('…');
+    }
+    s
+}
+
+/// The thread's HTML previews and links as `rex.ui.pick` items, newest first, each once. HTML
+/// previews only where T3 keeps their pages on this machine.
+pub fn items_in(state: &ThreadState, state_dir: Option<&Path>) -> Vec<Value> {
+    let attachments = state_dir.map(|d| d.join("attachments"));
+    let embeds = crate::media::embeds(state);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for block in transcript::blocks(state).iter().rev() {
+        if out.len() >= MOST {
+            break;
+        }
+        if let Some(embed) = embeds.get(&block.item_id) {
+            if let Some(dir) = attachments.as_ref().filter(|_| embed.safe()) {
+                let file = dir.join(format!("{}.html", embed.attachment));
+                let id = file.to_string_lossy().into_owned();
+                if file.is_file() && seen.insert(id.clone()) {
+                    out.push(json!({"id": id, "title": embed.title, "icon": "document"}));
+                }
+            }
+            continue;
+        }
+        if !matches!(block.kind, BlockKind::User | BlockKind::Assistant) {
+            continue;
+        }
+        for url in urls(&block.body) {
+            if out.len() < MOST && seen.insert(url.clone()) {
+                out.push(json!({"id": url, "title": short(&url), "icon": "globe"}));
+            }
+        }
+    }
+    out
+}
+
+/// [`items_in`] for a thread, `env/thread`, fetched from its machine.
+pub async fn items(thread: &str) -> Result<Vec<Value>> {
+    let (client, r) = t3::thread(thread)?;
+    let state = client.thread(&r.thread, true).await?;
+    Ok(items_in(&state, client.state_dir().as_deref()))
+}
+
+pub async fn print_items(thread: &str) -> Result<()> {
+    println!("{}", Value::Array(items(thread).await?));
+    Ok(())
+}
+
+/// What `terminal-browser open` takes: an http(s) URL, a bare host such as `localhost:3000`, or
+/// an HTML file's path. Nothing that could read as another scheme or as one of its options.
+fn target(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("Give an address to open");
+    }
+    let refuse = || anyhow::anyhow!("Only web addresses and HTML files open in the browser pane");
+    if raw.starts_with('-') || raw.chars().any(char::is_control) {
+        return Err(refuse());
+    }
+    if raw.starts_with('/') {
+        return Ok(raw.to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if ["http://", "https://"].iter().any(|s| lower.starts_with(s)) {
+        let rest = raw.split_once("://").map(|(_, r)| r).unwrap_or_default();
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if host.is_empty() || raw.contains(char::is_whitespace) {
+            return Err(refuse());
+        }
+        return Ok(raw.to_string());
+    }
+    if lower.starts_with("file:///") {
+        let path = raw["file://".len()..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default();
+        let path = unescape(path);
+        if path.chars().any(char::is_control) {
+            return Err(refuse());
+        }
+        return Ok(path);
+    }
+    // `host` or `host:port`, then a path, given a scheme so no `name:` reads as one.
+    let host = raw.split(['/', '?', '#']).next().unwrap_or_default();
+    let ok = !raw.contains(char::is_whitespace)
+        && match host.split_once(':') {
+            None => !host.is_empty(),
+            Some((name, port)) => {
+                !name.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok_and(|p| p > 0)
+            }
+        };
+    if !ok {
+        return Err(refuse());
+    }
+    Ok(format!("http://{raw}"))
+}
+
+/// `%XX` escapes in a file URL's path.
+fn unescape(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Runs `program` with `args`, quiet (terminal-browser's usage telemetry is on unless told
+/// otherwise) and within [`WAIT`]. None when it doesn't answer in time or can't start.
+async fn output(program: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut c = tokio::process::Command::new(program);
+    c.args(args).env("DO_NOT_TRACK", "1").kill_on_drop(true);
+    tokio::time::timeout(WAIT, c.output()).await.ok()?.ok()
+}
+
+/// Opens `url` beside the thread in the window holding `block`: as a tab in the browser already
+/// there, else in a new pane on the right.
+pub async fn open(block: &str, url: &str) -> Result<()> {
+    let url = target(url)?;
+    let program = program()
+        .with_context(|| format!("terminal-browser isn't installed: {INSTALL}, then try again"))?;
+    let rex = Rex::find();
+    let session = rex
+        .session_of(block)
+        .await
+        .context("Couldn't find this pane in Rex")?;
+    let mut window = find_window(&rex, &session, |w| {
+        blocks(w).any(|b| b["block_id"] == block)
+    })
+    .await?;
+    let id = window["window_id"].clone();
+    let pane = blocks(&window)
+        .find(|b| b["label"] == LABEL)
+        .and_then(|b| b["block_id"].as_str())
+        .map(str::to_string);
+    if let Some(pane) = pane {
+        let focus = json!({"session_id": session, "block_id": pane}).to_string();
+        let tab = tokio::time::timeout(DEADLINE, new_tab(&rex, &session, &pane, &program, &url))
+            .await
+            .map_err(|_| anyhow::anyhow!("terminal-browser didn't answer"))??;
+        if tab {
+            rex.call("session.focus_block", &focus).await?;
+            return rex.show_on_phones(&session).await;
+        }
+        // The pane has nothing running: replace it. Closing folds away the split it sat in, so
+        // the new one goes beside what's left.
+        rex.call("block.close", &focus).await?;
+        window = find_window(&rex, &session, |w| w["window_id"] == id).await?;
+    }
+    let data = json!({
+        "anchor": anchor(&window, block),
+        "ratio": RATIO,
+        "label": LABEL,
+        "argv": [
+            "/usr/bin/env",
+            "DO_NOT_TRACK=1",
+            program.to_string_lossy(),
+            "open",
+            url,
+        ],
+    });
+    let script = format!(
+        r#"local d = rex.json.decode({})
+local _, err = rex.session.new_split{{ anchor_id = d.anchor, direction = "horizontal",
+  side = "after", ratio = d.ratio, focus = true,
+  layout = {{ block = {{ flavor = "com.superlogical.terminal.shell", label = d.label,
+    options = {{ shell = "none", login = false, command = d.argv }} }} }} }}
+rex.session.disown_block{{}}
+if err then error(err, 0) end
+return {{}}"#,
+        lua_str(&data.to_string())
+    );
+    rex.lua(&session, &script).await?;
+    rex.show_on_phones(&session).await
+}
+
+/// Opens `url` as a tab in the browser in `pane`. False when the pane has nothing running.
+async fn new_tab(rex: &Rex, session: &str, pane: &str, program: &Path, url: &str) -> Result<bool> {
+    let Some(key) = browser_in(rex, session, pane, program).await? else {
+        return Ok(false);
+    };
+    let out = output(program, &["new-tab", "--browser", &key, url])
+        .await
+        .context("terminal-browser didn't answer")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.lines().map(str::trim).find(|l| !l.is_empty());
+        bail!("{}", why.unwrap_or("terminal-browser couldn't open a tab"));
+    }
+    Ok(true)
+}
+
+async fn find_window(rex: &Rex, session: &str, find: impl Fn(&Value) -> bool) -> Result<Value> {
+    let view = rex.inspect(session).await?;
+    view["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| find(w))
+        .cloned()
+        .context("Go to a T3 thread first")
+}
+
+/// What the browser splits off: the window's whole tiled layout, so it runs full height beside
+/// the conversation and a Reply pane under it alike.
+fn anchor(window: &Value, block: &str) -> String {
+    window["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["kind"] != "floating")
+        .find_map(|l| {
+            l["layout"]["split"]["split_id"]
+                .as_str()
+                .or(l["layout"]["block_id"].as_str())
+        })
+        .unwrap_or(block)
+        .to_string()
+}
+
+/// What a pane labelled Browser runs, from Rex's `process`.
+#[derive(Debug, PartialEq)]
+enum Runs {
+    /// terminal-browser, with its pid.
+    Browser(u64),
+    /// Nothing, or a shell at its prompt, as Rex restarting leaves a pane: safe to replace.
+    Idle,
+    /// Something else, left alone.
+    Other,
+}
+
+fn runs(process: &Value) -> Runs {
+    // A process's file name, from its path: Linux cuts a process name to 15 bytes.
+    let file = |p: &Value| -> String {
+        let path = p["path"]
+            .as_str()
+            .and_then(|p| Path::new(p).file_name()?.to_str());
+        path.or(p["name"].as_str())
+            .unwrap_or_default()
+            .trim_start_matches('-')
+            .to_string()
+    };
+    let child = &process["child"];
+    // No program: it exited. Only a pane tr3x labelled gets here.
+    let Some(pid) = child["pid"].as_u64() else {
+        return Runs::Idle;
+    };
+    if matches!(file(child).as_str(), "terminal-browser" | "terminal-browse") {
+        return Runs::Browser(pid);
+    }
+    // A shell pane's child is `login` on a Mac; what it runs now is its foreground.
+    let front = &process["foreground"];
+    let shell = ["zsh", "bash", "sh", "fish", "dash", "nu"].contains(&file(front).as_str());
+    if front["pid"].is_u64() && shell {
+        return Runs::Idle;
+    }
+    Runs::Other
+}
+
+/// The key `terminal-browser ls` gives the browser drawing in `pane`, the one on the pane's
+/// terminal: browsers share one background process, so the terminal tells them apart. None when
+/// the pane can be replaced; an error when it runs something else, or terminal-browser that
+/// can't be reached, so neither is ever closed.
+async fn browser_in(
+    rex: &Rex,
+    session: &str,
+    pane: &str,
+    program: &Path,
+) -> Result<Option<String>> {
+    let process = rex.block_method(session, pane, "process").await?;
+    let pid = match runs(&process) {
+        Runs::Browser(pid) => pid,
+        Runs::Idle => return Ok(None),
+        Runs::Other => bail!("A pane called {LABEL} is running something else"),
+    };
+    let unreachable =
+        || anyhow::anyhow!("Couldn't reach the browser in the pane; close it to start a new one");
+    let tty = tty_of(pid).await.ok_or_else(unreachable)?;
+    // A browser just started may not be listed yet; one that doesn't answer won't be.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let out = output(program, &["ls", "--all", "--json"])
+            .await
+            .ok_or_else(unreachable)?;
+        if out.status.success()
+            && let Ok(list) = serde_json::from_slice::<Value>(&out.stdout)
+            && let Some(key) = browser_on(&list, &tty)
+        {
+            return Ok(Some(key));
+        }
+    }
+    Err(unreachable())
+}
+
+fn browser_on(list: &Value, tty: &str) -> Option<String> {
+    list["browsers"]
+        .as_array()?
+        .iter()
+        .find(|b| b["tty"] == tty)
+        .and_then(|b| b["key"].as_str())
+        .map(str::to_string)
+}
+
+/// `pid`'s controlling terminal, as `/dev/ttys009`.
+async fn tty_of(pid: u64) -> Option<String> {
+    let out = output(Path::new("ps"), &["-o", "tty=", "-p", &pid.to_string()]).await?;
+    let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tty = tty.trim_start_matches("/dev/");
+    (out.status.success() && !matches!(tty, "" | "?" | "??")).then(|| format!("/dev/{tty}"))
+}
+
+fn blocks(window: &Value) -> impl Iterator<Item = &Value> {
+    window["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|l| l["blocks"].as_array().into_iter().flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_urls_in_prose_and_markdown() {
+        let text = "See https://a.dev/x. Also [docs](https://b.dev/y?q=1) and \
+                    `http://localhost:3000/` or <https://c.dev>, then https:// alone.";
+        assert_eq!(
+            urls(text),
+            [
+                "https://a.dev/x",
+                "https://b.dev/y?q=1",
+                "http://localhost:3000/",
+                "https://c.dev"
+            ]
+        );
+    }
+
+    #[test]
+    fn opens_web_addresses_and_files_only() {
+        for ok in ["https://x.dev", "HTTP://x.dev", "/tmp/a.html"] {
+            assert_eq!(target(ok).unwrap(), ok);
+        }
+        for bare in ["localhost:3000", "localhost:3000/a?b", "example.com"] {
+            assert_eq!(target(bare).unwrap(), format!("http://{bare}"));
+        }
+        assert_eq!(
+            target("javascript:1/alert(1)").unwrap(),
+            "http://javascript:1/alert(1)"
+        );
+        assert_eq!(target("file:///tmp/a%20b.html").unwrap(), "/tmp/a b.html");
+        assert_eq!(target("file:///tmp/a.html#x").unwrap(), "/tmp/a.html");
+        for bad in [
+            "",
+            " ",
+            "javascript:alert(1)",
+            "javascript:0;alert(1)",
+            "java\tscript:alert(1)",
+            "ssh://x",
+            "vscode://file/x",
+            "file://host/x",
+            "file://javascript:alert(1)",
+            "--allow-clipboard-read",
+            "localhost:99999",
+            "file:///tmp/a%00b.html",
+            "foo bar",
+            "http://",
+            "http:///path",
+            "https://a b",
+        ] {
+            assert!(target(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn replaces_only_a_pane_with_nothing_running() {
+        let browser = json!({"child": {"pid": 5, "name": "terminal-browse",
+            "path": "/x/MacOS/terminal-browser"}, "foreground": {"pid": 5}});
+        assert_eq!(runs(&browser), Runs::Browser(5));
+        assert_eq!(runs(&json!({"last_exit": 0})), Runs::Idle);
+        // As Rex reports a Mac shell pane: `login`, then the shell or what it runs.
+        let login = json!({"pid": 7, "name": "login", "path": "/usr/bin/login"});
+        let shell =
+            json!({"child": login, "foreground": {"pid": 8, "name": "zsh", "path": "/bin/zsh"}});
+        assert_eq!(runs(&shell), Runs::Idle);
+        let busy = json!({"child": login, "foreground": {"pid": 9, "name": "sleep"}});
+        assert_eq!(runs(&busy), Runs::Other);
+        assert_eq!(runs(&json!({"child": login})), Runs::Other);
+        let vim =
+            json!({"child": {"pid": 8, "name": "nvim"}, "foreground": {"pid": 8, "name": "nvim"}});
+        assert_eq!(runs(&vim), Runs::Other);
+    }
+
+    #[test]
+    fn lists_links_newest_first_once_and_skips_tool_output() {
+        let state = ThreadState::from_snapshot(&json!({"projection": {
+            "thread": {"id": "t"},
+            "runs": [{"id": "r1", "ordinal": 1, "status": "completed"}],
+            "turnItems": [
+                {"id": "u", "runId": "r1", "ordinal": 1, "type": "user_message",
+                    "text": "see https://old.dev"},
+                {"id": "c", "runId": "r1", "ordinal": 2, "type": "command_execution",
+                    "input": "curl https://tool.dev", "status": "completed"},
+                {"id": "a", "runId": "r1", "ordinal": 3, "type": "assistant_message",
+                    "text": "Try http://localhost:3000 or https://old.dev", "status": "completed"},
+            ],
+        }}))
+        .unwrap();
+        let ids: Vec<String> = items_in(&state, None)
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["http://localhost:3000", "https://old.dev"]);
+    }
+
+    #[test]
+    fn short_titles_drop_the_scheme() {
+        assert_eq!(short("https://example.com/"), "example.com");
+    }
+
+    #[test]
+    fn finds_the_browser_on_the_panes_terminal() {
+        let list = json!({"browsers": [
+            {"key": "9-1", "tty": "/dev/ttys008"},
+            {"key": "9-3", "tty": "/dev/ttys009"},
+        ]});
+        assert_eq!(browser_on(&list, "/dev/ttys009").as_deref(), Some("9-3"));
+        assert_eq!(browser_on(&list, "/dev/ttys001"), None);
+    }
+
+    #[test]
+    fn splits_off_the_whole_tiled_layout() {
+        let window = json!({"layers": [
+            {"kind": "tiled", "layout": {"split": {"split_id": "split:1"}}},
+            {"kind": "floating", "layout": {"block_id": "block:f"}},
+        ]});
+        assert_eq!(anchor(&window, "block:c"), "split:1");
+        let single = json!({"layers": [{"kind": "tiled", "layout": {"block_id": "block:c"}}]});
+        assert_eq!(anchor(&single, "block:x"), "block:c");
+    }
+}

@@ -27,6 +27,8 @@ its own: every message, approval and setting goes to T3.
 - **Status line.** `/status on` adds what's left of the context window, the prompt cache, the
   pull request and its checks, and your usage limits under Reply. Off, Reply warns when the
   context runs low.
+- **Browser pane.** ⌃⌘B or `/browse` opens a thread's link or HTML preview in a live browser on
+  the right, with [terminal-browser](https://terminal-browser.com).
 - **Pull requests.** `/pr create` commits, pushes and opens one; `/pr` shows it in a drawer.
 - **Updates itself.** tr3x updates in the background, and `/update` updates T3 on any machine
   and the Rex app on each Mac attached to it.
@@ -36,7 +38,7 @@ its own: every message, approval and setting goes to T3.
 | | |
 | --- | --- |
 | **Needs** | A Mac or Linux machine, [Rex](https://www.superlogical.com/rex), T3 Code running with at least one project: the app, or headless with `t3 up` |
-| **Optional** | Chrome or Chromium for HTML previews; [sup](https://github.com/superultrainc/sup) for pull requests, which the drawer offers to add |
+| **Optional** | Chrome or Chromium for HTML previews; [terminal-browser](https://terminal-browser.com) for the browser pane; [sup](https://github.com/superultrainc/sup) for pull requests, which the drawer offers to add |
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/macnason/tr3x/master/install.sh | sh

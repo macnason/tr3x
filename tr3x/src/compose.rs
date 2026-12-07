@@ -1555,6 +1555,28 @@ impl Composer {
                     let _ = tx.send(done);
                 });
             }
+            // The address given, else the thread's newest link or HTML preview, in
+            // terminal-browser on the right of the window.
+            "browse" => {
+                let newest = || {
+                    let state = self.state.as_ref()?;
+                    let items = crate::browse::items_in(state, self.client.state_dir().as_deref());
+                    items.first()?["id"].as_str().map(str::to_string)
+                };
+                let url = if arg.is_empty() {
+                    newest()
+                } else {
+                    Some(arg.to_string())
+                };
+                match (std::env::var("REX_BLOCK"), url) {
+                    (Err(_), _) => self.note("Run this in Rex", true),
+                    (_, None) => self.note("No links here yet: /browse an address", true),
+                    (Ok(block), Some(url)) => self.spawn(async move {
+                        crate::browse::open(&block, &url).await?;
+                        Ok(String::new())
+                    }),
+                }
+            }
             "pr" if matches!(arg, "" | "create") => {
                 let key = self.thread_key();
                 let create = arg == "create";

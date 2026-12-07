@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## Unreleased
+
+- A browser beside the thread. **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, and opens the one you pick in [terminal-browser](https://terminal-browser.com), a real Chromium in a Rex pane on the right of the window. `/browse` opens the newest, or the address you give it. More links open as tabs in the same browser. HTML previews are live there: click, scroll, type. terminal-browser is optional; `tr3x doctor` says whether it's there and how to install it.
+
 ## 0.1.10
 
 - `$` and `@` work in Reply and New Thread as in T3 Code. `$` lists the agent's skills anywhere in a message, and picks one as `$name`; `$5` or `$9.99` is money and opens nothing. `@` lists the files and folders in the thread's folder whose path the word matches, as T3 finds them, and a pick goes in as a link to the file, as T3 puts it.
