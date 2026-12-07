@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.10
+
 - `$` and `@` work in Reply and New Thread as in T3 Code. `$` lists the agent's skills anywhere in a message, and picks one as `$name`; `$5` or `$9.99` is money and opens nothing. `@` lists the files and folders in the thread's folder whose path the word matches, as T3 finds them, and a pick goes in as a link to the file, as T3 puts it.
 
 ## 0.1.9
