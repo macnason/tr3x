@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - **A browser beside the thread.** **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, or takes an address you type, and opens it in [terminal-browser](https://terminal-browser.com): a real Chromium in a Rex pane on the right of the window, beside the conversation and Reply. HTML previews are live there: click, scroll, type.
 - `/browse` in Reply opens the thread's newest link, or the address you give it: `/browse localhost:3000`. More links open as tabs in the same browser.
 - The browser runs on the machine Rex's server runs on, so `localhost` is that machine's, and every device on the session sees and drives the same page, phones included.
