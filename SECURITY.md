@@ -35,8 +35,9 @@ paired with. That's the job, so it's worth knowing exactly what it holds and who
 - **Rex's tailnet device**, on a Linux host: the installer runs Rex's server as a systemd user
   service and, where Tailscale is there, as its own HTTPS device on your tailnet.
 
-Nothing else of tr3x's own: no telemetry, no analytics, no other servers. The one exception is
-what an agent's HTML preview asks for, below.
+Nothing else of tr3x's own: no telemetry, no analytics, no other servers. The exceptions are
+what an agent's HTML preview asks for, and the browser pane, below: the pages you open in it,
+and terminal-browser's download from `terminal-browser.sh` when you press Enter on its offer.
 
 Updating itself means tr3x runs whatever this repository releases, as `install.sh` does. A
 release is checked against its SHA-256 and must say the version it claims, but both come from
@@ -64,6 +65,19 @@ If you don't want a thread's pages loaded unattended, don't install Chrome or Ch
 tr3x: without one, previews show as links. `TR3X_CHROME` points
 tr3x at a different browser, for instance one in a sandbox or on a network with limited
 access. `tr3x doctor` says whether it found one.
+
+## The browser pane
+
+The browser pane runs [terminal-browser](https://terminal-browser.com), a full Chromium, on the
+machine Rex's server runs on. It opens only what you pick or type, and only web addresses and
+local files. A page there can reach what that machine can, `localhost` and your tailnet
+included, as any browser tab would, and every device on the session drives it. tr3x passes it no
+tokens.
+
+Installing it from the pane checks the download against the SHA-256 terminal-browser's
+installer lists. Both come from terminal-browser's site, as with its own installer. tr3x turns
+its usage telemetry off (`DO_NOT_TRACK=1`). The pane stays optional: without terminal-browser,
+nothing installs or opens until you press Enter.
 
 ## Reporting a problem
 

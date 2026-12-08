@@ -185,6 +185,30 @@ machine it's paired with, and draws what T3 says into one Rex session.
   `~/Library/Caches/tr3x/icons`, else T3's monogram and colour. Provider logos are T3's, in
   `tr3x/assets/logos`.
 
+## The browser pane
+
+- Rex opens a clicked link on the device that clicks it and doesn't tell tr3x, so a click can't
+  reach the pane. **Open in Browser Pane…** (⌃⌘B) and `/browse` do it instead. The picker lists
+  the thread's last 40 links and HTML previews, newest first, each once, skipping tool output;
+  previews only where T3 keeps their pages on this machine. It also takes a typed address.
+- The pane splits off the right of the window's whole layout, so it runs full height beside the
+  conversation and a Reply pane alike. The thread keeps 42% of the width. One browser per
+  window: a second link opens as a tab in it (`terminal-browser ls` finds the browser on the
+  pane's terminal, since browsers share one background process).
+- It runs on the machine Rex's server runs on. `localhost` is that machine's, and every device
+  on the session sees and drives the same page.
+- Only `http(s)` addresses, a bare `host` or `host:port` (opened as `http://`), and local files
+  open. Other schemes, a leading `-` and control characters are refused.
+- An empty **Browser** pane, or one left at a shell prompt after a Rex restart, is reused. One
+  running something else is left alone.
+- Without terminal-browser, the pane offers to install it: Enter fetches
+  `terminal-browser.sh/install`, downloads the release it names for this machine, checks it
+  against the SHA-256 listed there, unpacks it to `~/.local/share/terminal-browser/app` and
+  writes the `~/.local/bin/terminal-browser` launcher. Then the pane opens the link. `q` closes; closing mid-download stops it and leaves nothing behind. On Linux it names
+  any system libraries Chromium still needs.
+- terminal-browser runs with `DO_NOT_TRACK=1`, so its usage telemetry stays off.
+  `tr3x doctor` says whether it's installed.
+
 ## Other devices
 
 Everything runs on the Mac with T3 and Rex's server. A laptop's or phone's Rex app attached

@@ -1,6 +1,6 @@
 ---
 name: tr3x
-description: Install, check, fix and drive tr3x, which shows T3 Code threads as tabs in the Rex terminal, on a Mac or Linux. Use when the user mentions tr3x, or the T3 Code session in Rex; asks to set it up, why a thread's tab is missing or wrong, to pair another machine, to change chat width, Reply placement or sessions; or wants a T3 thread settled, snoozed, pinned, renamed, forked, stopped, opened in T3, or its pull request shown, from a terminal.
+description: Install, check, fix and drive tr3x, which shows T3 Code threads as tabs in the Rex terminal, on a Mac or Linux. Use when the user mentions tr3x, or the T3 Code session in Rex; asks to set it up, why a thread's tab is missing or wrong, to pair another machine, to change chat width, Reply placement or sessions; or wants a T3 thread settled, snoozed, pinned, renamed, forked, stopped, opened in T3, its pull request shown, or a link opened in the browser pane.
 ---
 
 # tr3x
@@ -107,6 +107,12 @@ Thread actions take `--thread <env/thread>` or a thread id on this Mac. Inside a
    palette, or `tr3x unsettle --thread …` / `tr3x wake --thread …`, brings it back.
 4. A thread on another machine: `tr3x envs`. Not paired means `tr3x pair <machine>`.
 
+## When the browser pane won't open
+
+It needs terminal-browser. `tr3x doctor` says whether it's there; Enter in the pane installs
+it, or `curl -fsSL https://terminal-browser.sh/install | bash` (`brew install terminal-browser`
+on a Mac).
+
 ## Writing for a thread someone reads in tr3x
 
 If you're the agent in a T3 thread, the user may be reading you in Rex, on a Mac or a phone.
@@ -116,3 +122,6 @@ If you're the agent in a T3 thread, the user may be reading you in Rex, on a Mac
 - Pictures you attach show inline. An HTML preview shows as a snapshot of the page, so make it
   read at a glance: one chart or one layout, not a scrolling document.
 - Questions and approvals get buttons. Short option labels fit a phone.
+- Links and HTML previews you post are what ⌃⌘B and `/browse` list, newest first, to open in a
+  live browser beside the thread. Put the address you want them to try in your last reply, as a
+  full URL (`http://localhost:5173`).
