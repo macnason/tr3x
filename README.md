@@ -12,26 +12,27 @@ its own: every message, approval and setting goes to T3.
 
 ## What it does
 
-- **One tab per thread.** Approvals, questions, failures and unread results first, then the
-  inbox, then whatever's working.
-- **Reply where you read.** One input under the conversation, with T3's model, effort and access
-  chips. Approvals and questions are buttons: one click, or one tap on a phone.
-- **A real terminal.** Rex's scrollback, find, selection and links all work. Markdown, tables,
-  code, pictures and HTML previews render inline.
-- **Rex's markers are T3's.** A tab's dot shows what its thread waits on, and its icon the
-  provider: Claude, Codex, Cursor and the rest, as Rex shows them for their own CLIs.
-- **Every machine.** Threads from each machine you run T3 on share one session, in one order.
-- **Any screen.** Rex's Mac and iPhone apps watch the same session. ⌃⌘T (**Fit to This Device**)
-  sizes it to the one you're on.
-- **Usage limits.** A thread stopped on its limit says when it resets. Reply shows what's left.
-- **Status line.** `/status on` adds what's left of the context window, the prompt cache, the
-  pull request and its checks, and your usage limits under Reply. Off, Reply warns when the
-  context runs low.
-- **Browser pane.** ⌃⌘B or `/browse` opens a thread's link or HTML preview in a live browser on
-  the right, with [terminal-browser](https://terminal-browser.com).
-- **Pull requests.** `/pr create` commits, pushes and opens one; `/pr` shows it in a drawer.
-- **Updates itself.** tr3x updates in the background, and `/update` updates T3 on any machine
-  and the Rex app on each Mac attached to it.
+1. **One tab per thread.** Approvals, questions, failures and unread results first, then the
+   inbox, then whatever's working.
+2. **Reply where you read.** One input under the conversation, with T3's model, effort and access
+   chips. Approvals and questions are buttons: one click, or one tap on a phone.
+3. **A browser beside the thread.** *New in 0.2.* ⌃⌘B or `/browse` opens a thread's link,
+   dev server or HTML preview in a live Chromium on the right: click, scroll, type. `localhost`
+   is the machine Rex's server runs on, and every device, phone too, drives the same page. Uses
+   [terminal-browser](https://terminal-browser.com), which the pane offers to install.
+4. **Every machine.** Threads from each machine you run T3 on share one session, in one order.
+5. **Any screen.** Rex's Mac and iPhone apps watch the same session. ⌃⌘T (**Fit to This Device**)
+   sizes it to the one you're on.
+6. **Rex's markers are T3's.** A tab's dot shows what its thread waits on, and its icon the
+   provider: Claude, Codex, Cursor and the rest.
+7. **A real terminal.** Rex's scrollback, find, selection and links all work. Markdown, tables,
+   code and pictures render inline, and HTML previews as snapshots.
+8. **Pull requests.** `/pr create` commits, pushes and opens one; `/pr` shows it in a drawer.
+9. **Limits and status.** A thread stopped on its usage limit says when it resets. `/status on`
+   adds context left, prompt cache, pull request checks and usage under Reply. Off, Reply still
+   warns when the context runs low.
+10. **Updates itself.** tr3x updates in the background. `/update` updates T3 on any machine and
+    the Rex app on each Mac attached to it.
 
 ## Install
 
@@ -63,6 +64,7 @@ automatic updates. From a clone, `sh install.sh` builds with cargo instead.
 | Start a thread | ⌘T in the session, or ⌃⌘N anywhere. The chips pick project, model and worktree. ⌃⌘O picks a project and worktree first. |
 | Reply | Type under the conversation, Enter. `/` lists commands and the agent's skills, `$` its skills, `@` files. |
 | Answer an approval | Click **Approve**, **Always** or **Decline**, or type `a`, `s` or `d`. |
+| Open a link or preview | ⌃⌘B picks from the thread's links and previews, newest first. `/browse localhost:3000` opens an address. |
 | Jump to what needs you | ⌃⌘I, on any machine. |
 | Settle a thread | Close its tab. **Find Thread…** (⌘⇧P) brings it back. |
 
@@ -91,7 +93,7 @@ npx skills add macnason/tr3x
 
 - [Using tr3x](docs/usage.md): every key, command and setting, and known limits.
 - [Choosing the host](docs/hosting.md): which machine runs Rex and sync, and moving it.
-- [How it works](docs/how-it-works.md): sync, pairing, the panes, and install in detail.
+- [How it works](docs/how-it-works.md): sync, pairing, the panes, the browser pane, and install in detail.
 - [Contributing](CONTRIBUTING.md): building, testing, and clean screenshots.
 - [Security](SECURITY.md): what tr3x can reach, where its tokens live, and reporting a problem.
 
