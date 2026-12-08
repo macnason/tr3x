@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A browser beside the thread. **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, and opens the one you pick in [terminal-browser](https://terminal-browser.com), a real Chromium in a Rex pane on the right of the window. `/browse` opens the newest, or the address you give it. More links open as tabs in the same browser. HTML previews are live there: click, scroll, type. terminal-browser is optional; `tr3x doctor` says whether it's there and how to install it.
+- A browser beside the thread. **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, and opens the one you pick in [terminal-browser](https://terminal-browser.com), a real Chromium in a Rex pane on the right of the window. `/browse` opens the newest, or the address you give it. More links open as tabs in the same browser. HTML previews are live there: click, scroll, type. terminal-browser is optional: without it, the pane offers to install it (Enter installs, `q` closes), checked against the checksum its installer publishes, then opens the link.
 
 ## 0.1.10
 

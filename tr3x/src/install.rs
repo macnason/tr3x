@@ -812,10 +812,10 @@ pub async fn doctor() -> Result<()> {
         mark(
             Mark::Warn,
             "No terminal-browser",
-            "Open in Browser Pane is off",
+            "the browser pane offers to add it",
         );
         println!(
-            "  Optional, for pages beside a thread: `{}`.",
+            "  Optional, for pages beside a thread: Enter in the browser pane installs it, or `{}`.",
             crate::browse::INSTALL
         );
     }

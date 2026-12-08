@@ -219,11 +219,11 @@ async fn output(program: &Path, args: &[&str]) -> Option<std::process::Output> {
 }
 
 /// Opens `url` beside the thread in the window holding `block`: as a tab in the browser already
-/// there, else in a new pane on the right.
+/// there, else in a new pane on the right. Without terminal-browser, the pane offers to install
+/// it, then opens `url`.
 pub async fn open(block: &str, url: &str) -> Result<()> {
     let url = target(url)?;
-    let program = program()
-        .with_context(|| format!("terminal-browser isn't installed: {INSTALL}, then try again"))?;
+    let program = program();
     let rex = Rex::find();
     let session = rex
         .session_of(block)
@@ -240,29 +240,47 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
         .map(str::to_string);
     if let Some(pane) = pane {
         let focus = json!({"session_id": session, "block_id": pane}).to_string();
-        let tab = tokio::time::timeout(DEADLINE, new_tab(&rex, &session, &pane, &program, &url))
-            .await
-            .map_err(|_| anyhow::anyhow!("terminal-browser didn't answer"))??;
-        if tab {
-            rex.call("session.focus_block", &focus).await?;
-            return rex.show_on_phones(&session).await;
+        let process = rex.block_method(&session, &pane, "process").await?;
+        match (runs(&process), &program) {
+            (Runs::Browser(pid), Some(program)) => {
+                tokio::time::timeout(DEADLINE, new_tab(pid, program, &url))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("terminal-browser didn't answer"))??;
+                rex.call("session.focus_block", &focus).await?;
+                return rex.show_on_phones(&session).await;
+            }
+            // Offering to install it already, or installing it.
+            (Runs::Installer, _) | (Runs::Browser(_), None) => {
+                rex.call("session.focus_block", &focus).await?;
+                return rex.show_on_phones(&session).await;
+            }
+            (Runs::Other, _) => bail!("A pane called {LABEL} is running something else"),
+            // Nothing running: replace it. Closing folds away the split it sat in, so the new
+            // one goes beside what's left.
+            (Runs::Idle, _) => {
+                rex.call("block.close", &focus).await?;
+                window = find_window(&rex, &session, |w| w["window_id"] == id).await?;
+            }
         }
-        // The pane has nothing running: replace it. Closing folds away the split it sat in, so
-        // the new one goes beside what's left.
-        rex.call("block.close", &focus).await?;
-        window = find_window(&rex, &session, |w| w["window_id"] == id).await?;
     }
+    let argv = match &program {
+        Some(program) => vec![
+            "/usr/bin/env".to_string(),
+            "DO_NOT_TRACK=1".to_string(),
+            program.to_string_lossy().into_owned(),
+            "open".to_string(),
+            url,
+        ],
+        None => {
+            let exe = crate::icons::real_exe().to_string_lossy().into_owned();
+            crate::rex::pane_argv(&exe, &["browser-pane", "--", &url])
+        }
+    };
     let data = json!({
         "anchor": anchor(&window, block),
         "ratio": RATIO,
         "label": LABEL,
-        "argv": [
-            "/usr/bin/env",
-            "DO_NOT_TRACK=1",
-            program.to_string_lossy(),
-            "open",
-            url,
-        ],
+        "argv": argv,
     });
     let script = format!(
         r#"local d = rex.json.decode({})
@@ -279,11 +297,68 @@ return {{}}"#,
     rex.show_on_phones(&session).await
 }
 
-/// Opens `url` as a tab in the browser in `pane`. False when the pane has nothing running.
-async fn new_tab(rex: &Rex, session: &str, pane: &str, program: &Path, url: &str) -> Result<bool> {
-    let Some(key) = browser_in(rex, session, pane, program).await? else {
-        return Ok(false);
+/// The pane opened without terminal-browser: Enter installs it, then the pane becomes it on
+/// `url`; `q` closes.
+pub async fn pane(url: String) -> Result<()> {
+    use crate::chat::{BOLD, DIM, GREEN, RED, RESET, YELLOW};
+    use crate::term::out;
+    let program = match program() {
+        Some(program) => program,
+        None => {
+            out(&format!(
+                "\r\n {BOLD}terminal-browser{RESET} isn't installed\r\n {DIM}{url}{RESET}\r\n\r\n {BOLD}Enter{RESET} installs terminal-browser {DIM}· q closes{RESET}\r\n"
+            ));
+            if !crate::pr::confirm().await {
+                return Ok(());
+            }
+            let installed = async {
+                let release = crate::terminal_browser::latest().await?;
+                out(&format!(
+                    "\r\n {DIM}Downloading terminal-browser {} ({} MB)…{RESET}\r\n",
+                    release.version,
+                    release.size / 1_000_000
+                ));
+                crate::terminal_browser::install(&release).await
+            }
+            .await;
+            match installed {
+                Ok((at, missing)) => {
+                    out(&format!(
+                        " {GREEN}✓{RESET} terminal-browser {DIM}{}{RESET}\r\n",
+                        at.display()
+                    ));
+                    if !missing.is_empty() {
+                        out(&format!(
+                            " {YELLOW}!{RESET} Missing system libraries: {}\r\n {DIM}Install them, then any key opens it{RESET}\r\n",
+                            missing.join(" ")
+                        ));
+                        crate::pr::wait_key().await;
+                    }
+                    at
+                }
+                Err(e) => {
+                    out(&format!(
+                        " {RED}✗{RESET} {e:#}\r\n {DIM}{INSTALL}{RESET}\r\n"
+                    ));
+                    crate::pr::wait_key().await;
+                    return Ok(());
+                }
+            }
+        }
     };
+    out("\x1b[2J\x1b[H");
+    // The pane becomes the browser, so a later link finds it there and opens as a tab.
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&program)
+        .args(["open", &url])
+        .env("DO_NOT_TRACK", "1")
+        .exec();
+    Err(err).context("couldn't start terminal-browser")
+}
+
+/// Opens `url` as a tab in the browser `pid` runs.
+async fn new_tab(pid: u64, program: &Path, url: &str) -> Result<()> {
+    let key = browser_in(pid, program).await?;
     let out = output(program, &["new-tab", "--browser", &key, url])
         .await
         .context("terminal-browser didn't answer")?;
@@ -292,7 +367,7 @@ async fn new_tab(rex: &Rex, session: &str, pane: &str, program: &Path, url: &str
         let why = why.lines().map(str::trim).find(|l| !l.is_empty());
         bail!("{}", why.unwrap_or("terminal-browser couldn't open a tab"));
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn find_window(rex: &Rex, session: &str, find: impl Fn(&Value) -> bool) -> Result<Value> {
@@ -330,6 +405,8 @@ enum Runs {
     Browser(u64),
     /// Nothing, or a shell at its prompt, as Rex restarting leaves a pane: safe to replace.
     Idle,
+    /// tr3x, offering to install terminal-browser or installing it.
+    Installer,
     /// Something else, left alone.
     Other,
 }
@@ -350,8 +427,10 @@ fn runs(process: &Value) -> Runs {
     let Some(pid) = child["pid"].as_u64() else {
         return Runs::Idle;
     };
-    if matches!(file(child).as_str(), "terminal-browser" | "terminal-browse") {
-        return Runs::Browser(pid);
+    match file(child).as_str() {
+        "terminal-browser" | "terminal-browse" => return Runs::Browser(pid),
+        "tr3x" => return Runs::Installer,
+        _ => {}
     }
     // A shell pane's child is `login` on a Mac; what it runs now is its foreground.
     let front = &process["foreground"];
@@ -362,22 +441,10 @@ fn runs(process: &Value) -> Runs {
     Runs::Other
 }
 
-/// The key `terminal-browser ls` gives the browser drawing in `pane`, the one on the pane's
-/// terminal: browsers share one background process, so the terminal tells them apart. None when
-/// the pane can be replaced; an error when it runs something else, or terminal-browser that
-/// can't be reached, so neither is ever closed.
-async fn browser_in(
-    rex: &Rex,
-    session: &str,
-    pane: &str,
-    program: &Path,
-) -> Result<Option<String>> {
-    let process = rex.block_method(session, pane, "process").await?;
-    let pid = match runs(&process) {
-        Runs::Browser(pid) => pid,
-        Runs::Idle => return Ok(None),
-        Runs::Other => bail!("A pane called {LABEL} is running something else"),
-    };
+/// The key `terminal-browser ls` gives the browser `pid` runs, the one on its terminal: browsers
+/// share one background process, so the terminal tells them apart. An error when it can't be
+/// reached, so it's never closed.
+async fn browser_in(pid: u64, program: &Path) -> Result<String> {
     let unreachable =
         || anyhow::anyhow!("Couldn't reach the browser in the pane; close it to start a new one");
     let tty = tty_of(pid).await.ok_or_else(unreachable)?;
@@ -393,7 +460,7 @@ async fn browser_in(
             && let Ok(list) = serde_json::from_slice::<Value>(&out.stdout)
             && let Some(key) = browser_on(&list, &tty)
         {
-            return Ok(Some(key));
+            return Ok(key);
         }
     }
     Err(unreachable())
@@ -496,6 +563,8 @@ mod tests {
         let vim =
             json!({"child": {"pid": 8, "name": "nvim"}, "foreground": {"pid": 8, "name": "nvim"}});
         assert_eq!(runs(&vim), Runs::Other);
+        let offer = json!({"child": {"pid": 4, "name": "tr3x", "path": "/x/bin/tr3x"}});
+        assert_eq!(runs(&offer), Runs::Installer);
     }
 
     #[test]

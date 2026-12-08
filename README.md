@@ -38,7 +38,7 @@ its own: every message, approval and setting goes to T3.
 | | |
 | --- | --- |
 | **Needs** | A Mac or Linux machine, [Rex](https://www.superlogical.com/rex), T3 Code running with at least one project: the app, or headless with `t3 up` |
-| **Optional** | Chrome or Chromium for HTML previews; [terminal-browser](https://terminal-browser.com) for the browser pane; [sup](https://github.com/superultrainc/sup) for pull requests, which the drawer offers to add |
+| **Optional** | Chrome or Chromium for HTML previews; [terminal-browser](https://terminal-browser.com) for the browser pane, which offers to add it; [sup](https://github.com/superultrainc/sup) for pull requests, which the drawer offers to add |
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/macnason/tr3x/master/install.sh | sh
