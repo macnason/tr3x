@@ -174,7 +174,7 @@ fn target(raw: &str) -> Result<String> {
             .next()
             .unwrap_or_default();
         let path = unescape(path);
-        if path.chars().any(char::is_control) {
+        if path.chars().any(char::is_control) || path.starts_with("//") {
             return Err(refuse());
         }
         return Ok(path);
@@ -234,6 +234,10 @@ async fn output(program: &Path, args: &[&str]) -> Option<std::process::Output> {
 pub async fn open(block: &str, url: &str) -> Result<()> {
     let url = target(url)?;
     let program = program();
+    // One budget for waiting on the lock, a pane starting and a new tab, inside the palette's
+    // 20 s.
+    let until = tokio::time::Instant::now() + DEADLINE;
+    let left = || until.saturating_duration_since(tokio::time::Instant::now());
     // One open at a time, so two quick links make one pane, not two.
     let _lock = crate::terminal_browser::lock(
         &crate::state::dir().join("browse-open.lock"),
@@ -257,10 +261,14 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
         .map(str::to_string);
     if let Some(pane) = pane {
         let focus = json!({"session_id": session, "block_id": pane}).to_string();
-        // A pane just opened may not be the browser yet: wait for it a little.
+        // A pane just opened may not be the browser yet: wait for it a little. One that never
+        // gets past a shell, or never starts, has nothing to lose.
         let mut now = Runs::Starting;
         for attempt in 0..8 {
             if attempt > 0 {
+                if left() < Duration::from_secs(8) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             now = runs(&rex.block_method(&session, &pane, "process").await?);
@@ -268,15 +276,18 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
                 break;
             }
         }
+        if now == Runs::Starting {
+            now = Runs::Idle;
+        }
         match (now, &program) {
             (Runs::Browser(pid), Some(program)) => {
-                tokio::time::timeout(DEADLINE, new_tab(pid, program, &url))
+                tokio::time::timeout(left(), new_tab(pid, program, &url))
                     .await
                     .map_err(|_| anyhow::anyhow!("terminal-browser didn't answer"))??;
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
             }
-            // Offering to install it already, installing it, or still starting it.
+            // Offering to install it already, or installing it.
             (Runs::Installer | Runs::Starting, _) | (Runs::Browser(_), None) => {
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
@@ -328,16 +339,30 @@ return {{}}"#,
 /// `url`; `q` closes.
 pub async fn pane(url: String) -> Result<()> {
     use crate::term::out;
-    let result = become_browser(&url).await;
-    if let Err(e) = &result {
-        out(&format!(
-            "\r\n {}✗{} {e:#}\r\n",
-            crate::chat::RED,
-            crate::chat::RESET
-        ));
-        crate::pr::wait_key().await;
+    use tokio::signal::unix::{SignalKind, signal};
+    // Closing the pane drops what it's doing: an install stops curl and tar and clears what
+    // they left. Held to the end, since tokio doesn't hand signals back; `exec` resets them.
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let run = async {
+        let result = become_browser(&url).await;
+        if let Err(e) = &result {
+            out(&format!(
+                "\r\n {}✗{} {e:#}\r\n",
+                crate::chat::RED,
+                crate::chat::RESET
+            ));
+            crate::pr::wait_key().await;
+        }
+        result
+    };
+    tokio::select! {
+        result = run => result,
+        _ = hup.recv() => Ok(()),
+        _ = term.recv() => Ok(()),
+        _ = int.recv() => Ok(()),
     }
-    result
 }
 
 async fn become_browser(url: &str) -> Result<()> {
@@ -365,19 +390,9 @@ async fn become_browser(url: &str) -> Result<()> {
                 ));
                 crate::terminal_browser::install(&release).await
             };
-            // Closing the pane drops the install, which stops curl and tar and clears what
-            // they left.
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut hup = signal(SignalKind::hangup())?;
-            let mut term = signal(SignalKind::terminate())?;
-            let mut int = signal(SignalKind::interrupt())?;
-            let (at, missing) = tokio::select! {
-                installed = installing => installed
-                    .with_context(|| format!("couldn't install terminal-browser; try `{INSTALL}`"))?,
-                _ = hup.recv() => return Ok(()),
-                _ = term.recv() => return Ok(()),
-                _ = int.recv() => return Ok(()),
-            };
+            let (at, missing) = installing
+                .await
+                .with_context(|| format!("couldn't install terminal-browser; try `{INSTALL}`"))?;
             out(&format!(
                 " {GREEN}✓{RESET} terminal-browser {DIM}{}{RESET}\r\n",
                 at.display()
@@ -477,31 +492,38 @@ fn runs(process: &Value) -> Runs {
     // No program: it exited, if Rex says how; else it hasn't started yet. Only a pane tr3x
     // labelled gets here.
     let Some(pid) = child["pid"].as_u64() else {
-        return if process.get("last_exit").is_some() {
-            Runs::Idle
-        } else {
+        return if process["last_exit"].is_null() {
             Runs::Starting
+        } else {
+            Runs::Idle
         };
     };
-    let me = crate::icons::real_exe();
-    let me = me.file_name().and_then(|n| n.to_str()).unwrap_or("tr3x");
-    match file(child).as_str() {
-        "terminal-browser" | "terminal-browse" => return Runs::Browser(pid),
-        "tr3x" => return Runs::Installer,
-        name if name == me => return Runs::Installer,
-        // The pane's command runs through `env`, and the launcher is an `sh` script.
-        "env" | "sh" | "dash" => return Runs::Starting,
-        _ => {}
-    }
-    // A shell pane's child is `login` on a Mac; what it runs now is its foreground.
+    let browser = |name: &str| matches!(name, "terminal-browser" | "terminal-browse");
     let front = &process["foreground"];
-    let shell = ["zsh", "bash", "sh", "fish", "dash", "nu"].contains(&file(front).as_str());
+    let (child_file, front_file) = (file(child), file(front));
+    if browser(&child_file) {
+        return Runs::Browser(pid);
+    }
     // A browser behind a launcher that doesn't `exec` it.
-    if matches!(file(front).as_str(), "terminal-browser" | "terminal-browse")
+    if browser(&front_file)
         && let Some(pid) = front["pid"].as_u64()
     {
         return Runs::Browser(pid);
     }
+    let me = crate::icons::real_exe();
+    let me = me.file_name().and_then(|n| n.to_str()).unwrap_or("tr3x");
+    if child_file == "tr3x" || child_file == me {
+        return Runs::Installer;
+    }
+    // The pane's command runs through `env`, and the launcher is an `sh` script: on their way
+    // to the browser, unless they run something else. `open` takes one that stays a shell for
+    // idle.
+    let sh = |name: &str| matches!(name, "sh" | "dash");
+    if child_file == "env" || (sh(&child_file) && (front.is_null() || sh(&front_file))) {
+        return Runs::Starting;
+    }
+    // A shell pane's child is `login` on a Mac; what it runs now is its foreground.
+    let shell = ["zsh", "bash", "sh", "fish", "dash", "nu"].contains(&front_file.as_str());
     if front["pid"].is_u64() && shell {
         return Runs::Idle;
     }
@@ -609,6 +631,8 @@ mod tests {
             "http:///path",
             "https://a b",
             "//evil.dev/x",
+            "file:////evil.dev/x",
+            "file:///%2fevil.dev/x",
         ] {
             assert!(target(bad).is_err(), "{bad:?}");
         }
@@ -635,6 +659,10 @@ mod tests {
         assert_eq!(runs(&offer), Runs::Installer);
         // Just opened: no program yet, then `env` and the launcher before they exec it.
         assert_eq!(runs(&json!({})), Runs::Starting);
+        assert_eq!(
+            runs(&json!({"last_exit": null, "child": null})),
+            Runs::Starting
+        );
         let env = json!({"child": {"pid": 3, "name": "env", "path": "/usr/bin/env"}});
         assert_eq!(runs(&env), Runs::Starting);
         let launcher = json!({"child": {"pid": 3, "name": "sh", "path": "/bin/sh"},
@@ -643,6 +671,12 @@ mod tests {
         let wrapped = json!({"child": {"pid": 3, "name": "bash", "path": "/bin/bash"},
             "foreground": {"pid": 6, "name": "terminal-browse", "path": "/a/terminal-browser"}});
         assert_eq!(runs(&wrapped), Runs::Browser(6));
+        let sh_wrapped = json!({"child": {"pid": 3, "name": "sh", "path": "/bin/sh"},
+            "foreground": {"pid": 6, "name": "terminal-browse", "path": "/a/terminal-browser"}});
+        assert_eq!(runs(&sh_wrapped), Runs::Browser(6));
+        let sh_busy = json!({"child": {"pid": 3, "name": "sh", "path": "/bin/sh"},
+            "foreground": {"pid": 9, "name": "nvim", "path": "/usr/bin/nvim"}});
+        assert_eq!(runs(&sh_busy), Runs::Other);
     }
 
     #[test]
