@@ -382,6 +382,7 @@ pub(crate) async fn sha256(path: &Path) -> Result<String> {
     let out = tokio::process::Command::new(program)
         .args(args)
         .arg(path)
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("couldn't run {program} to check the download"))?;

@@ -264,9 +264,11 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
         // A pane just opened may not be the browser yet: wait for it a little. One that never
         // gets past a shell, or never starts, has nothing to lose.
         let mut now = Runs::Starting;
+        let mut waited = true;
         for attempt in 0..8 {
             if attempt > 0 {
                 if left() < Duration::from_secs(8) {
+                    waited = false;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -276,7 +278,8 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
                 break;
             }
         }
-        if now == Runs::Starting {
+        // Out of time before it could start: leave it, rather than close what may be starting.
+        if now == Runs::Starting && waited {
             now = Runs::Idle;
         }
         match (now, &program) {
@@ -287,7 +290,7 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
             }
-            // Offering to install it already, or installing it.
+            // Offering to install it already, installing it, or not given time to start.
             (Runs::Installer | Runs::Starting, _) | (Runs::Browser(_), None) => {
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
