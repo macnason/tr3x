@@ -4,8 +4,8 @@
 //! it does in `main.rs` (the palette) and `compose.rs` (Reply).
 //!
 //! Actions that need more than the focused thread (New Thread, Open Project…, Answer…,
-//! Find Thread…, Snooze Thread…, Fit to This Device, pairing, sessions, Open Thread in T3 Code)
-//! are written out in `rex/tr3x.lua`.
+//! Find Thread…, Snooze Thread…, Open in Browser Pane…, Fit to This Device, pairing, sessions,
+//! Open Thread in T3 Code) are written out in `rex/tr3x.lua`.
 
 pub struct Action {
     /// The Rex action's name, `t3_…`, which `rex.bind` takes. Empty: Reply only.
@@ -204,6 +204,10 @@ pub const ALL: &[Action] = &[
     },
     Action {
         slash: slash("open", "Open in T3 Code", None),
+        ..NONE
+    },
+    Action {
+        slash: slash("browse", "Open in a browser pane", Some("address")),
         ..NONE
     },
     Action {

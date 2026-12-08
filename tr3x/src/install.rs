@@ -806,6 +806,20 @@ pub async fn doctor() -> Result<()> {
         );
     }
 
+    if crate::browse::program().is_some() {
+        step(true, "terminal-browser", "for the browser pane");
+    } else {
+        mark(
+            Mark::Warn,
+            "No terminal-browser",
+            "the browser pane offers to add it",
+        );
+        println!(
+            "  Optional, for pages beside a thread: Enter in the browser pane installs it, or `{}`.",
+            crate::browse::INSTALL
+        );
+    }
+
     if failed > 0 {
         bail!("{failed} check(s) failed");
     }

@@ -420,7 +420,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// Enter says yes; Esc, `q` or the pane closing says no.
-async fn confirm() -> bool {
+pub(crate) async fn confirm() -> bool {
     let _ = crossterm::terminal::enable_raw_mode();
     let mut input = EventStream::new();
     let yes = loop {
@@ -453,7 +453,7 @@ fn linked(thread: &Value) -> Option<&Value> {
 }
 
 /// Holds the pane open on what it says until a key, or a minute.
-async fn wait_key() {
+pub(crate) async fn wait_key() {
     let _ = crossterm::terminal::enable_raw_mode();
     let mut input = EventStream::new();
     let _ = tokio::time::timeout(Duration::from_secs(60), async {

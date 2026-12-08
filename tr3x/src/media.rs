@@ -57,6 +57,18 @@ pub struct Embed {
     pub height: u64,
 }
 
+impl Embed {
+    /// Whether the attachment id is a plain file name, safe to join to the attachments folder.
+    pub fn safe(&self) -> bool {
+        !self.attachment.is_empty()
+            && self
+                .attachment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            && !self.attachment.contains("..")
+    }
+}
+
 impl Media {
     /// The page an `html_render` embed shows, when it's on this Mac.
     pub fn html_file(&self, attachment: &str) -> Option<PathBuf> {
@@ -239,13 +251,7 @@ impl Media {
 
     /// Starts a snapshot unless cached, queued, or tried twice in this scheme.
     pub fn ask(&mut self, embed: &Embed, done: mpsc::UnboundedSender<Ready>) {
-        let safe = !embed.attachment.is_empty()
-            && embed
-                .attachment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-            && !embed.attachment.contains("..");
-        if !safe || self.snapshots.contains_key(&embed.attachment) {
+        if !embed.safe() || self.snapshots.contains_key(&embed.attachment) {
             return;
         }
         if self.asked.contains_key(&embed.attachment) {

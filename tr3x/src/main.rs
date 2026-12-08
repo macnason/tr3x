@@ -3,6 +3,7 @@
 
 mod actions;
 mod ask;
+mod browse;
 mod chat;
 mod compose;
 mod draft;
@@ -40,6 +41,7 @@ mod sync;
 mod t3;
 mod tabs;
 mod term;
+mod terminal_browser;
 mod update;
 mod usage;
 mod waiting;
@@ -244,6 +246,21 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Print the thread's links and HTML previews as `rex.ui.pick` items, newest first, for
+    /// Open in Browser Pane….
+    #[command(hide = true)]
+    Links(Target),
+    /// Open an address or HTML file in terminal-browser, in a pane beside the thread.
+    #[command(hide = true)]
+    Browse {
+        url: String,
+        /// The thread's pane, as Rex actions pass `ctx.block_id`.
+        #[arg(long, env = "REX_BLOCK")]
+        block: String,
+    },
+    /// The browser pane without terminal-browser: offers to install it, then opens `url`.
+    #[command(hide = true)]
+    BrowserPane { url: String },
     /// The pull request drawer, as `pr` opens it.
     #[command(hide = true)]
     PrPane {
@@ -844,6 +861,9 @@ async fn run(cli: Cli) -> Result<()> {
             let block = target.block.context("run this in a T3 window in Rex")?;
             pr::open(&thread, &block, create).await
         }
+        Command::Links(t) => browse::print_items(&t.resolve().await?).await,
+        Command::Browse { url, block } => browse::open(&block, &url).await,
+        Command::BrowserPane { url } => browse::pane(url).await,
         Command::PrPane { thread, create } => pr::pane(thread, create).await,
         Command::Which(t) => {
             println!("{}", t.resolve().await?);
