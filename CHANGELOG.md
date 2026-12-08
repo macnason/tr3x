@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- A browser beside the thread. **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, and opens the one you pick in [terminal-browser](https://terminal-browser.com), a real Chromium in a Rex pane on the right of the window. `/browse` opens the newest, or the address you give it. More links open as tabs in the same browser. HTML previews are live there: click, scroll, type. terminal-browser is optional: without it, the pane offers to install it (Enter installs, `q` closes), checked against the checksum its installer publishes, then opens the link.
+- **A browser beside the thread.** **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, or takes an address you type, and opens it in [terminal-browser](https://terminal-browser.com): a real Chromium in a Rex pane on the right of the window, beside the conversation and Reply. HTML previews are live there: click, scroll, type.
+- `/browse` in Reply opens the thread's newest link, or the address you give it: `/browse localhost:3000`. More links open as tabs in the same browser.
+- The browser runs on the machine Rex's server runs on, so `localhost` is that machine's, and every device on the session sees and drives the same page, phones included.
+- terminal-browser is optional. Without it, the pane offers to install it: Enter downloads the release its installer names for this machine, checks it against the installer's SHA-256, puts it in `~/.local/bin`, and opens the link; `q` closes. Closing the pane mid-download stops it and leaves nothing behind. `tr3x doctor` says whether it's there.
+- Only web addresses, bare `host:port` and local files open in the pane; other schemes are refused.
 
 ## 0.1.10
 
