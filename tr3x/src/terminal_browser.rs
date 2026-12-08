@@ -4,6 +4,7 @@
 //! starting it. tr3x never installs it on its own; the pane that opens without it offers to.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -19,19 +20,74 @@ pub struct Release {
     pub size: u64,
 }
 
-fn home() -> PathBuf {
+/// The home folder, only when it's an absolute path: never the folder tr3x started in.
+pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_default()
+        .filter(|h| h.is_absolute())
 }
 
 /// Where the launcher goes, which [`crate::browse::program`] finds.
-pub fn target() -> PathBuf {
-    home().join(".local/bin/terminal-browser")
+pub fn target() -> Result<PathBuf> {
+    Ok(home()
+        .context("HOME isn't set, so there's nowhere to install terminal-browser")?
+        .join(".local/bin/terminal-browser"))
 }
 
-fn app_dir() -> PathBuf {
-    home().join(".local/share/terminal-browser/app")
+fn app_dir() -> Result<PathBuf> {
+    Ok(target()?
+        .ancestors()
+        .nth(3)
+        .context("no home folder")?
+        .join(".local/share/terminal-browser/app"))
+}
+
+/// An exclusive `flock` on `path`, waiting up to `wait` for it. The OS lets go if the holder
+/// dies, so a closed pane never leaves it held.
+pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error.into());
+        }
+        if tokio::time::Instant::now() >= until {
+            bail!("timed out waiting for {}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Removes what an install leaves half-done, however it stops: finished, failed, or dropped
+/// when the pane closes.
+struct Cleanup(Vec<PathBuf>);
+
+impl Cleanup {
+    fn clear(&self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_dir_all(path);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// This machine as the install script names it: `darwin-arm64`, `linux-x64`…
@@ -95,17 +151,36 @@ pub async fn latest() -> Result<Release> {
 }
 
 /// Downloads `release`, checks it, and installs it. Returns the launcher, and any system
-/// libraries Linux is missing for it.
+/// libraries Linux is missing for it. One install at a time across panes; one that finds
+/// terminal-browser installed once it gets its turn is done.
 pub async fn install(release: &Release) -> Result<(PathBuf, Vec<String>)> {
-    let dir = crate::state::dir().join("terminal-browser-download");
-    let _ = std::fs::remove_dir_all(&dir);
+    let target = target()?;
+    let app = app_dir()?;
+    let state = crate::state::dir();
+    let _lock = lock(
+        &state.join("terminal-browser-install.lock"),
+        Duration::from_secs(1800),
+    )
+    .await
+    .context("another pane's install of terminal-browser didn't finish")?;
+    if target.is_file() && app.join("bin/terminal-browser").is_file() {
+        return Ok((target, missing_libraries(&app)));
+    }
+    let dir = state.join("terminal-browser-download");
+    let fresh = app.with_extension("new");
+    let old = app.with_extension("old");
+    let launcher_tmp = target.with_extension("new");
+    let cleanup = Cleanup(vec![
+        dir.clone(),
+        fresh.clone(),
+        old.clone(),
+        launcher_tmp.clone(),
+    ]);
+    // Anything an install whose pane was killed outright left.
+    cleanup.clear();
     std::fs::create_dir_all(&dir)?;
-    let result = fetch_into(release, &dir).await;
-    let _ = std::fs::remove_dir_all(&dir);
-    result
-}
+    std::fs::create_dir_all(&fresh)?;
 
-async fn fetch_into(release: &Release, dir: &Path) -> Result<(PathBuf, Vec<String>)> {
     let tarball = dir.join("terminal-browser.tar.gz");
     let tarball_s = tarball.to_string_lossy().into_owned();
     // It's well over 100 MB.
@@ -115,40 +190,45 @@ async fn fetch_into(release: &Release, dir: &Path) -> Result<(PathBuf, Vec<Strin
     if crate::update::sha256(&tarball).await? != release.sha256 {
         bail!("terminal-browser's download doesn't match its checksum");
     }
-    let app = app_dir();
-    let fresh = app.with_extension("new");
-    let _ = std::fs::remove_dir_all(&fresh);
-    std::fs::create_dir_all(&fresh)?;
     let status = tokio::process::Command::new("tar")
         .arg("-xzf")
         .arg(&tarball)
         .arg("-C")
         .arg(&fresh)
         .args(["--strip-components", "1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
         .status()
         .await?;
     if !status.success() || !fresh.join("bin/terminal-browser").is_file() {
-        let _ = std::fs::remove_dir_all(&fresh);
         bail!("couldn't unpack terminal-browser");
     }
-    let _ = std::fs::remove_dir_all(&app);
-    std::fs::rename(&fresh, &app)?;
     if crate::platform::MAC {
         // A download can be quarantined; this one was asked for.
         let _ = std::process::Command::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine"])
-            .arg(&app)
+            .arg(&fresh)
             .output();
     }
-    let target = target();
+    // A copy already there moves aside until the new one is in, and comes back if it can't be.
+    let had = app.exists();
+    if had {
+        std::fs::rename(&app, &old)?;
+    }
+    if let Err(e) = std::fs::rename(&fresh, &app) {
+        if had {
+            let _ = std::fs::rename(&old, &app);
+        }
+        return Err(e).context("couldn't put terminal-browser in place");
+    }
     std::fs::create_dir_all(target.parent().context("no home folder")?)?;
-    let tmp = target.with_extension("new");
-    std::fs::write(&tmp, launcher(&app.join("bin/terminal-browser")))?;
+    std::fs::write(&launcher_tmp, launcher(&app.join("bin/terminal-browser")))?;
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&launcher_tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&tmp, &target)?;
+    std::fs::rename(&launcher_tmp, &target)?;
     Ok((target, missing_libraries(&app)))
 }
 
@@ -210,6 +290,16 @@ mod tests {
         assert_eq!(release_in(&script, "windows-x64"), None);
     }
 
+    #[tokio::test]
+    async fn an_install_waits_for_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let held = lock(&path, Duration::ZERO).await.unwrap();
+        assert!(lock(&path, Duration::from_millis(300)).await.is_err());
+        drop(held);
+        assert!(lock(&path, Duration::ZERO).await.is_ok());
+    }
+
     #[test]
     fn the_launcher_quotes_its_path() {
         assert_eq!(
@@ -237,7 +327,13 @@ mod tests {
         let release = latest().await.unwrap();
         let (at, _) = install(&release).await.unwrap();
         assert_eq!(at, home.path().join(".local/bin/terminal-browser"));
-        assert!(app_dir().join("bin/terminal-browser").is_file());
+        let app = app_dir().unwrap();
+        assert!(app.join("bin/terminal-browser").is_file());
         assert!(!home.path().join("state/terminal-browser-download").exists());
+        assert!(!app.with_extension("new").exists());
+        // A second install with it there finds it and downloads nothing.
+        let started = std::time::Instant::now();
+        install(&release).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

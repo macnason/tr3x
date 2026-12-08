@@ -42,14 +42,21 @@ pub const INSTALL: &str = "curl -fsSL https://terminal-browser.sh/install | bash
 pub fn program() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin")))
+        .chain(crate::terminal_browser::home().map(|h| h.join(".local/bin")))
         .chain([
             "/opt/homebrew/bin".into(),
             "/usr/local/bin".into(),
             "/home/linuxbrew/.linuxbrew/bin".into(),
         ])
+        // Absolute, so a pane started elsewhere finds the same one, and without `=`, which
+        // `env` would take for a variable.
+        .filter(|d| d.is_absolute() && !d.to_string_lossy().contains('='))
         .map(|d| d.join("terminal-browser"))
-        .find(|p| p.is_file())
+        .find(|p| {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// The http(s) URLs in `text`, in order, without trailing punctuation.
@@ -146,6 +153,9 @@ fn target(raw: &str) -> Result<String> {
     if raw.starts_with('-') || raw.chars().any(char::is_control) {
         return Err(refuse());
     }
+    if raw.starts_with("//") {
+        return Err(refuse());
+    }
     if raw.starts_with('/') {
         return Ok(raw.to_string());
     }
@@ -224,6 +234,13 @@ async fn output(program: &Path, args: &[&str]) -> Option<std::process::Output> {
 pub async fn open(block: &str, url: &str) -> Result<()> {
     let url = target(url)?;
     let program = program();
+    // One open at a time, so two quick links make one pane, not two.
+    let _lock = crate::terminal_browser::lock(
+        &crate::state::dir().join("browse-open.lock"),
+        Duration::from_secs(5),
+    )
+    .await
+    .context("Another link is still opening; try again")?;
     let rex = Rex::find();
     let session = rex
         .session_of(block)
@@ -240,8 +257,18 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
         .map(str::to_string);
     if let Some(pane) = pane {
         let focus = json!({"session_id": session, "block_id": pane}).to_string();
-        let process = rex.block_method(&session, &pane, "process").await?;
-        match (runs(&process), &program) {
+        // A pane just opened may not be the browser yet: wait for it a little.
+        let mut now = Runs::Starting;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            now = runs(&rex.block_method(&session, &pane, "process").await?);
+            if now != Runs::Starting {
+                break;
+            }
+        }
+        match (now, &program) {
             (Runs::Browser(pid), Some(program)) => {
                 tokio::time::timeout(DEADLINE, new_tab(pid, program, &url))
                     .await
@@ -249,8 +276,8 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
             }
-            // Offering to install it already, or installing it.
-            (Runs::Installer, _) | (Runs::Browser(_), None) => {
+            // Offering to install it already, installing it, or still starting it.
+            (Runs::Installer | Runs::Starting, _) | (Runs::Browser(_), None) => {
                 rex.call("session.focus_block", &focus).await?;
                 return rex.show_on_phones(&session).await;
             }
@@ -300,8 +327,23 @@ return {{}}"#,
 /// The pane opened without terminal-browser: Enter installs it, then the pane becomes it on
 /// `url`; `q` closes.
 pub async fn pane(url: String) -> Result<()> {
-    use crate::chat::{BOLD, DIM, GREEN, RED, RESET, YELLOW};
     use crate::term::out;
+    let result = become_browser(&url).await;
+    if let Err(e) = &result {
+        out(&format!(
+            "\r\n {}✗{} {e:#}\r\n",
+            crate::chat::RED,
+            crate::chat::RESET
+        ));
+        crate::pr::wait_key().await;
+    }
+    result
+}
+
+async fn become_browser(url: &str) -> Result<()> {
+    use crate::chat::{BOLD, DIM, GREEN, RESET, YELLOW};
+    use crate::term::out;
+    let url = target(url)?;
     let program = match program() {
         Some(program) => program,
         None => {
@@ -311,39 +353,45 @@ pub async fn pane(url: String) -> Result<()> {
             if !crate::pr::confirm().await {
                 return Ok(());
             }
-            let installed = async {
+            let installing = async {
                 let release = crate::terminal_browser::latest().await?;
+                let size = match release.size / 1_000_000 {
+                    0 => String::new(),
+                    mb => format!(" ({mb} MB)"),
+                };
                 out(&format!(
-                    "\r\n {DIM}Downloading terminal-browser {} ({} MB)…{RESET}\r\n",
-                    release.version,
-                    release.size / 1_000_000
+                    "\r\n {DIM}Downloading terminal-browser {}{size}…{RESET}\r\n",
+                    release.version
                 ));
                 crate::terminal_browser::install(&release).await
-            }
-            .await;
-            match installed {
-                Ok((at, missing)) => {
-                    out(&format!(
-                        " {GREEN}✓{RESET} terminal-browser {DIM}{}{RESET}\r\n",
-                        at.display()
-                    ));
-                    if !missing.is_empty() {
-                        out(&format!(
-                            " {YELLOW}!{RESET} Missing system libraries: {}\r\n {DIM}Install them, then any key opens it{RESET}\r\n",
-                            missing.join(" ")
-                        ));
-                        crate::pr::wait_key().await;
-                    }
-                    at
-                }
-                Err(e) => {
-                    out(&format!(
-                        " {RED}✗{RESET} {e:#}\r\n {DIM}{INSTALL}{RESET}\r\n"
-                    ));
-                    crate::pr::wait_key().await;
+            };
+            // Closing the pane drops the install, which stops curl and tar and clears what
+            // they left.
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut hup = signal(SignalKind::hangup())?;
+            let mut term = signal(SignalKind::terminate())?;
+            let mut int = signal(SignalKind::interrupt())?;
+            let (at, missing) = tokio::select! {
+                installed = installing => installed
+                    .with_context(|| format!("couldn't install terminal-browser; try `{INSTALL}`"))?,
+                _ = hup.recv() => return Ok(()),
+                _ = term.recv() => return Ok(()),
+                _ = int.recv() => return Ok(()),
+            };
+            out(&format!(
+                " {GREEN}✓{RESET} terminal-browser {DIM}{}{RESET}\r\n",
+                at.display()
+            ));
+            if !missing.is_empty() {
+                out(&format!(
+                    " {YELLOW}!{RESET} Missing system libraries: {}\r\n\r\n {BOLD}Enter{RESET} opens it once they're installed {DIM}· q closes{RESET}\r\n",
+                    missing.join(" ")
+                ));
+                if !crate::pr::confirm().await {
                     return Ok(());
                 }
             }
+            at
         }
     };
     out("\x1b[2J\x1b[H");
@@ -407,6 +455,9 @@ enum Runs {
     Idle,
     /// tr3x, offering to install terminal-browser or installing it.
     Installer,
+    /// On its way to terminal-browser: not started yet, or `env` or its launcher before they
+    /// `exec` it.
+    Starting,
     /// Something else, left alone.
     Other,
 }
@@ -423,18 +474,34 @@ fn runs(process: &Value) -> Runs {
             .to_string()
     };
     let child = &process["child"];
-    // No program: it exited. Only a pane tr3x labelled gets here.
+    // No program: it exited, if Rex says how; else it hasn't started yet. Only a pane tr3x
+    // labelled gets here.
     let Some(pid) = child["pid"].as_u64() else {
-        return Runs::Idle;
+        return if process.get("last_exit").is_some() {
+            Runs::Idle
+        } else {
+            Runs::Starting
+        };
     };
+    let me = crate::icons::real_exe();
+    let me = me.file_name().and_then(|n| n.to_str()).unwrap_or("tr3x");
     match file(child).as_str() {
         "terminal-browser" | "terminal-browse" => return Runs::Browser(pid),
         "tr3x" => return Runs::Installer,
+        name if name == me => return Runs::Installer,
+        // The pane's command runs through `env`, and the launcher is an `sh` script.
+        "env" | "sh" | "dash" => return Runs::Starting,
         _ => {}
     }
     // A shell pane's child is `login` on a Mac; what it runs now is its foreground.
     let front = &process["foreground"];
     let shell = ["zsh", "bash", "sh", "fish", "dash", "nu"].contains(&file(front).as_str());
+    // A browser behind a launcher that doesn't `exec` it.
+    if matches!(file(front).as_str(), "terminal-browser" | "terminal-browse")
+        && let Some(pid) = front["pid"].as_u64()
+    {
+        return Runs::Browser(pid);
+    }
     if front["pid"].is_u64() && shell {
         return Runs::Idle;
     }
@@ -541,6 +608,7 @@ mod tests {
             "http://",
             "http:///path",
             "https://a b",
+            "//evil.dev/x",
         ] {
             assert!(target(bad).is_err(), "{bad:?}");
         }
@@ -565,6 +633,16 @@ mod tests {
         assert_eq!(runs(&vim), Runs::Other);
         let offer = json!({"child": {"pid": 4, "name": "tr3x", "path": "/x/bin/tr3x"}});
         assert_eq!(runs(&offer), Runs::Installer);
+        // Just opened: no program yet, then `env` and the launcher before they exec it.
+        assert_eq!(runs(&json!({})), Runs::Starting);
+        let env = json!({"child": {"pid": 3, "name": "env", "path": "/usr/bin/env"}});
+        assert_eq!(runs(&env), Runs::Starting);
+        let launcher = json!({"child": {"pid": 3, "name": "sh", "path": "/bin/sh"},
+            "foreground": {"pid": 3, "name": "sh", "path": "/bin/sh"}});
+        assert_eq!(runs(&launcher), Runs::Starting);
+        let wrapped = json!({"child": {"pid": 3, "name": "bash", "path": "/bin/bash"},
+            "foreground": {"pid": 6, "name": "terminal-browse", "path": "/a/terminal-browser"}});
+        assert_eq!(runs(&wrapped), Runs::Browser(6));
     }
 
     #[test]
