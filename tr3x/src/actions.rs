@@ -4,7 +4,7 @@
 //! it does in `main.rs` (the palette) and `compose.rs` (Reply).
 //!
 //! Actions that need more than the focused thread (New Thread, Open Project…, Answer…,
-//! Find Thread…, Snooze Thread…, Open in Browser Pane…, Fit to This Device, pairing, sessions,
+//! Find Thread…, Snooze Thread…, Open…, Fit to This Device, pairing, sessions,
 //! Open Thread in T3 Code) are written out in `rex/tr3x.lua`.
 
 pub struct Action {
@@ -207,7 +207,15 @@ pub const ALL: &[Action] = &[
         ..NONE
     },
     Action {
-        slash: slash("browse", "Open in a browser pane", Some("address")),
+        slash: slash("browse", "Open beside the thread", Some("address or path")),
+        ..NONE
+    },
+    Action {
+        slash: slash("diff", "Show this thread's changes beside it", None),
+        ..NONE
+    },
+    Action {
+        slash: slash("sim", "Open a simulator beside the thread", None),
         ..NONE
     },
     Action {

@@ -14,6 +14,7 @@ mod fold;
 mod forward;
 mod icons;
 mod install;
+mod leaf;
 mod link;
 mod machines;
 mod media;
@@ -44,6 +45,7 @@ mod term;
 mod terminal_browser;
 mod update;
 mod usage;
+mod viewer;
 mod waiting;
 mod width;
 
@@ -246,11 +248,12 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// Print the thread's links and HTML previews as `rex.ui.pick` items, newest first, for
-    /// Open in Browser Pane….
+    /// Print what Open… lists, as `rex.ui.pick` items: the thread's changes, pull request
+    /// and simulator, then its links, previews and documents, newest first. For
+    /// Open….
     #[command(hide = true)]
     Links(Target),
-    /// Open an address or HTML file in terminal-browser, in a pane beside the thread.
+    /// Open an address, file, or picker id beside the thread: in Leaf, else terminal-browser.
     #[command(hide = true)]
     Browse {
         url: String,

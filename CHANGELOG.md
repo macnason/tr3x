@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Leaf beside the thread.** With [Leaf](https://github.com/DeepanshuMishraa/leaf) installed on a Mac, the browser pane becomes **Open…** (⌃⌘B), listing what the conversation touched last first, and shows more than pages: the thread's changes as a side-by-side diff, its pull request, a simulator, and the Markdown, PDFs, Office files and pictures the thread mentions, as well as links and HTML previews in Leaf's WebKit browser. One pane shows at a time; the last four it showed keep running out of sight, listed first under **Open…**, so going back to a page, document or simulator is instant and finds it as you left it.
+- `/diff` shows the thread's changes beside it, `/sim` a simulator once `leaf sim install` has run, and `/browse` takes a file's path as well as an address.
+- terminal-browser still opens pages when Leaf isn't installed, off macOS, or with `TR3X_BROWSER=terminal-browser`.
+
 ## 0.2.0
 
 - **A browser beside the thread.** **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, or takes an address you type, and opens it in [terminal-browser](https://terminal-browser.com): a real Chromium in a Rex pane on the right of the window, beside the conversation and Reply. HTML previews are live there: click, scroll, type.

@@ -1188,7 +1188,10 @@ mod tests {
         let m = rank(&e, "model");
         assert_eq!((e[m[0]].kind, e[m[1]].kind), (Kind::Rex, Kind::Command));
         // Shorter prefix matches first, then by kind and name.
-        assert_eq!(names(&e, "s")[..4], ["stop", "steer", "settle", "snooze"]);
+        assert_eq!(
+            names(&e, "s")[..5],
+            ["sim", "stop", "steer", "settle", "snooze"]
+        );
         assert_eq!(names(&e, "/sett")[0], "settle");
         // Fuzzy: in order, not together.
         assert_eq!(names(&e, "cpt"), ["compact"]);

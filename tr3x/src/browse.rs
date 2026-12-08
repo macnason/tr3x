@@ -2,12 +2,16 @@
 //! with the kitty graphics protocol, in a pane split off the right of the thread's window.
 //!
 //! Rex opens a link someone clicks on the device they click it on, and doesn't tell tr3x, so a
-//! click can't be routed here. Open in Browser Pane… (⌃⌘B) and Reply's `/browse` do it instead:
+//! click can't be routed here. Open… (⌃⌘B) and Reply's `/browse` do it instead:
 //! they list the thread's links and HTML previews, newest first, and open the one picked. The
 //! pane runs on the machine Rex's server runs on, so `localhost` is that machine's, and every
 //! device looking at the session sees and drives the same page.
 //!
 //! One browser per window: a second link opens as a tab in the browser already there.
+//!
+//! With Leaf installed ([`crate::leaf`]) the pane is Leaf instead, and shows more than pages:
+//! the thread's changes, its pull request, a simulator, and the documents it mentions. Leaf's
+//! browser takes no address once it's running, so each pick replaces what the pane shows.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +26,9 @@ use crate::rex::{Rex, lua_str};
 use crate::t3;
 
 /// The pane's block label, which finds it again.
-const LABEL: &str = "Browser";
+const LABEL: &str = "Viewer";
+/// What the pane was called before.
+const OLD_LABELS: [&str; 2] = ["Browser", "Beside"];
 /// The thread's share of the window beside the browser.
 const RATIO: f64 = 0.42;
 /// How many links the picker lists.
@@ -97,14 +103,23 @@ fn short(url: &str) -> String {
     s
 }
 
-/// The thread's HTML previews and links as `rex.ui.pick` items, newest first, each once. HTML
-/// previews only where T3 keeps their pages on this machine.
+/// The thread's HTML previews, links and documents as `rex.ui.pick` items, newest first, each
+/// once. HTML previews only where T3 keeps their pages on this machine.
 pub fn items_in(state: &ThreadState, state_dir: Option<&Path>) -> Vec<Value> {
+    ranked_in(state, state_dir)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// [`items_in`], each with its age: how many blocks back from the newest it was mentioned.
+/// Within a message, in the order it mentions them.
+fn ranked_in(state: &ThreadState, state_dir: Option<&Path>) -> Vec<(usize, Value)> {
     let attachments = state_dir.map(|d| d.join("attachments"));
     let embeds = crate::media::embeds(state);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for block in transcript::blocks(state).iter().rev() {
+    for (age, block) in transcript::blocks(state).iter().rev().enumerate() {
         if out.len() >= MOST {
             break;
         }
@@ -113,7 +128,10 @@ pub fn items_in(state: &ThreadState, state_dir: Option<&Path>) -> Vec<Value> {
                 let file = dir.join(format!("{}.html", embed.attachment));
                 let id = file.to_string_lossy().into_owned();
                 if file.is_file() && seen.insert(id.clone()) {
-                    out.push(json!({"id": id, "title": embed.title, "icon": "document"}));
+                    out.push((
+                        age,
+                        json!({"id": id, "title": embed.title, "icon": "document"}),
+                    ));
                 }
             }
             continue;
@@ -121,20 +139,146 @@ pub fn items_in(state: &ThreadState, state_dir: Option<&Path>) -> Vec<Value> {
         if !matches!(block.kind, BlockKind::User | BlockKind::Assistant) {
             continue;
         }
-        for url in urls(&block.body) {
-            if out.len() < MOST && seen.insert(url.clone()) {
-                out.push(json!({"id": url, "title": short(&url), "icon": "globe"}));
+        let body = &block.body;
+        let mut here: Vec<(usize, String, Value)> = Vec::new();
+        let leaf = crate::leaf::usable().is_some();
+        for url in urls(body) {
+            let at = body.find(&url).unwrap_or(0);
+            let item = match crate::leaf::pull_request(&url).filter(|_| leaf) {
+                Some((repo, n)) => {
+                    json!({"id": format!("pr:{url}"), "title": format!("Pull Request #{n}"), "subtitle": repo, "icon": "branch"})
+                }
+                None => json!({"id": url, "title": short(&url), "icon": "globe"}),
+            };
+            here.push((at, url, item));
+        }
+        for path in crate::leaf::paths(body) {
+            let id = path.to_string_lossy().into_owned();
+            let at = body.find(&id).unwrap_or(0);
+            here.push((at, id, crate::leaf::file_item(&path)));
+        }
+        here.sort_by_key(|(at, ..)| *at);
+        for (_, id, item) in here {
+            if out.len() < MOST && seen.insert(id) {
+                out.push((age, item));
             }
         }
     }
     out
 }
 
+/// What the viewer has open for `thread` first, the one showing at the top, each marked.
+fn open_first(thread: &str, mut items: Vec<Value>) -> Vec<Value> {
+    let kept = crate::viewer::for_thread(thread);
+    let mut top = Vec::new();
+    for (i, k) in kept.iter().enumerate() {
+        let mark = if i == 0 { "Showing" } else { "Open" };
+        let mut item = match items.iter().position(|v| v["id"] == k.id.as_str()) {
+            Some(at) => items.remove(at),
+            None => json!({"id": k.id, "title": k.title, "icon": icon_for(&k.id)}),
+        };
+        item["subtitle"] = json!(mark);
+        top.push(item);
+    }
+    top.extend(items);
+    top
+}
+
+/// The icon for a picker id with no item of its own.
+fn icon_for(id: &str) -> &'static str {
+    match id.split_once(':').map(|(kind, _)| kind) {
+        Some("diff") => "code",
+        Some("pr") => "branch",
+        Some("sim") => "package",
+        Some("http" | "https") => "globe",
+        _ => "document",
+    }
+}
+
+/// How many blocks back the thread last edited a file, if it has.
+fn last_edit(state: &ThreadState) -> Option<usize> {
+    transcript::blocks(state)
+        .iter()
+        .rev()
+        .position(|b| b.kind == BlockKind::Tool && b.item_type == "file_change")
+}
+
+/// The picker's items, most likely wanted first: whatever the conversation touched last. The
+/// thread's changes rank by its last file edit, its pull request by its last mention, and a
+/// simulator comes last.
+fn rank(state: &ThreadState, extras: Vec<Value>, mentioned: Vec<(usize, Value)>) -> Vec<Value> {
+    let blocks = transcript::blocks(state);
+    let mentioned_at = |needle: &str| {
+        blocks.iter().rev().position(|b| {
+            matches!(b.kind, BlockKind::User | BlockKind::Assistant) && b.body.contains(needle)
+        })
+    };
+    let mut all: Vec<(usize, usize, Value)> = Vec::new();
+    for item in extras {
+        let id = item["id"].as_str().unwrap_or_default();
+        // Behind anything the conversation mentioned when the thread never touched it.
+        let age = if id.starts_with("diff:") {
+            last_edit(state).unwrap_or(usize::MAX - 2)
+        } else if let Some(url) = id.strip_prefix("pr:") {
+            mentioned_at(url).unwrap_or(usize::MAX - 1)
+        } else {
+            usize::MAX
+        };
+        all.push((age, 0, item));
+    }
+    all.extend(mentioned.into_iter().map(|(age, v)| (age, 1, v)));
+    // Stable: within a block, the thread's own things, then mentions in order.
+    all.sort_by_key(|(age, own, _)| (*age, *own));
+    // The linked pull request can be mentioned too: keep it where it ranks best.
+    let mut seen = HashSet::new();
+    all.into_iter()
+        .map(|(.., v)| v)
+        .filter(|v| seen.insert(v["id"].as_str().unwrap_or_default().to_string()))
+        .collect()
+}
+
 /// [`items_in`] for a thread, `env/thread`, fetched from its machine.
 pub async fn items(thread: &str) -> Result<Vec<Value>> {
     let (client, r) = t3::thread(thread)?;
     let state = client.thread(&r.thread, true).await?;
-    Ok(items_in(&state, client.state_dir().as_deref()))
+    let own = extras(&client, &state).await;
+    let mentioned = ranked_in(&state, client.state_dir().as_deref());
+    Ok(open_first(thread, rank(&state, own, mentioned)))
+}
+
+/// The thread's changes, pull request and a simulator, when Leaf can show them.
+pub async fn extras(client: &t3client::env::Env, state: &ThreadState) -> Vec<Value> {
+    let thread = state.thread();
+    let folder = match thread["worktreePath"].as_str() {
+        Some(dir) => Some(dir.to_string()),
+        None => match (thread["projectId"].as_str(), client.shell().await) {
+            (Some(id), Ok(shell)) => shell
+                .projects
+                .iter()
+                .find(|p| p["id"] == id)
+                .and_then(|p| p["workspaceRoot"].as_str())
+                .map(String::from),
+            _ => None,
+        },
+    };
+    crate::leaf::extras(thread, folder.as_deref()).await
+}
+
+/// Opens the thread's first item whose id starts with `kind`, as `diff:` or `sim:`.
+pub async fn open_kind(block: &str, thread: &str, kind: &str, missing: &str) -> Result<()> {
+    if crate::leaf::usable().is_none() {
+        bail!(
+            "Leaf shows this beside the thread. Install it: {}",
+            crate::leaf::INSTALL
+        );
+    }
+    let items = items(thread).await?;
+    let id = items
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .find(|id| id.starts_with(kind))
+        .with_context(|| missing.to_string())?;
+    open(block, id).await
 }
 
 pub async fn print_items(thread: &str) -> Result<()> {
@@ -231,8 +375,21 @@ async fn output(program: &Path, args: &[&str]) -> Option<std::process::Output> {
 /// Opens `url` beside the thread in the window holding `block`: as a tab in the browser already
 /// there, else in a new pane on the right. Without terminal-browser, the pane offers to install
 /// it, then opens `url`.
-pub async fn open(block: &str, url: &str) -> Result<()> {
-    let url = target(url)?;
+pub async fn open(block: &str, raw: &str) -> Result<()> {
+    use crate::leaf::Target;
+    let picked = match Target::parse(raw)? {
+        Some(t) => t,
+        None => Target::Web(target(raw)?),
+    };
+    if let Some(leaf) = crate::leaf::usable() {
+        return open_leaf(block, &leaf, picked).await;
+    }
+    let Target::Web(url) = picked else {
+        bail!(
+            "Leaf shows this beside the thread. Install it: {}",
+            crate::leaf::INSTALL
+        );
+    };
     let program = program();
     // One budget for waiting on the lock, a pane starting and a new tab, inside the palette's
     // 20 s.
@@ -256,7 +413,7 @@ pub async fn open(block: &str, url: &str) -> Result<()> {
     .await?;
     let id = window["window_id"].clone();
     let pane = blocks(&window)
-        .find(|b| b["label"] == LABEL)
+        .find(|b| b["label"] == LABEL || OLD_LABELS.iter().any(|l| b["label"] == *l))
         .and_then(|b| b["block_id"].as_str())
         .map(str::to_string);
     if let Some(pane) = pane {
@@ -336,6 +493,183 @@ return {{}}"#,
     );
     rex.lua(&session, &script).await?;
     rex.show_on_phones(&session).await
+}
+
+/// Opens `target` in Leaf beside the thread in the window holding `block`, in place of
+/// whatever the pane showed.
+async fn open_leaf(block: &str, leaf: &Path, target: crate::leaf::Target) -> Result<()> {
+    use crate::viewer::{self, Kept};
+    let key = target.key();
+    let title = target.title();
+    let target = match target {
+        // Leaf's browser takes addresses; an HTML file goes as a file URL.
+        crate::leaf::Target::Web(path) if path.starts_with('/') => crate::leaf::Target::Web(
+            format!("file://{}", path.replace('%', "%25").replace(' ', "%20")),
+        ),
+        t => t,
+    };
+    let _lock = crate::terminal_browser::lock(
+        &crate::state::dir().join("browse-open.lock"),
+        Duration::from_secs(5),
+    )
+    .await
+    .context("Something else is still opening; try again")?;
+    let rex = Rex::find();
+    let session = rex
+        .session_of(block)
+        .await
+        .context("Couldn't find this pane in Rex")?;
+    let view = rex.inspect(&session).await?;
+    let window = view["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| blocks(w).any(|b| b["block_id"] == block))
+        .cloned()
+        .context("Go to a T3 thread first")?;
+    let wid = window["window_id"].as_str().unwrap_or_default().to_string();
+    let thread = blocks(&window)
+        .filter_map(|b| b["label"].as_str()?.strip_prefix("t3:"))
+        .next()
+        .map(str::to_string);
+    let windows: HashSet<String> = view["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["window_id"].as_str().map(str::to_string))
+        .collect();
+    let session_arg = json!({"session_id": session}).to_string();
+    let alive: HashSet<String> = rex.call("session.list_blocks", &session_arg).await?["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["block_id"].as_str().map(str::to_string))
+        .collect();
+    let visible: Vec<String> = blocks(&window)
+        .filter(|b| b["label"] == LABEL || OLD_LABELS.iter().any(|l| b["label"] == *l))
+        .filter_map(|b| b["block_id"].as_str().map(str::to_string))
+        .collect();
+    let mut kept = viewer::load();
+    kept.retain(|k| k.session != session || alive.contains(&k.block));
+    let call = |method: &'static str, args: Value| {
+        let rex = &rex;
+        async move { rex.call(method, &args.to_string()).await }
+    };
+    // Showing it already: go to it.
+    if let Some(v) = visible
+        .iter()
+        .find(|v| kept.iter().any(|k| &k.block == *v && k.id == key))
+    {
+        call(
+            "session.focus_block",
+            json!({"session_id": session, "block_id": v}),
+        )
+        .await?;
+        if let Some(k) = kept.iter_mut().find(|k| &k.block == v) {
+            k.used = viewer::now();
+        }
+        viewer::save(&kept);
+        return rex.show_on_phones(&session).await;
+    }
+    let reuse = kept
+        .iter()
+        .find(|k| k.window == wid && k.id == key && !visible.contains(&k.block))
+        .map(|k| k.block.clone());
+    let before: HashSet<String> = blocks(&window)
+        .filter_map(|b| b["block_id"].as_str().map(str::to_string))
+        .collect();
+    // In the pane's place: beside it, then it goes, so the new one takes its space.
+    let shown = match (&reuse, visible.first()) {
+        (Some(r), Some(v)) => {
+            call(
+                "session.move_block",
+                json!({"session_id": session, "block_id": r, "anchor_block_id": v}),
+            )
+            .await?;
+            r.clone()
+        }
+        (Some(r), None) => {
+            call("session.move_block", json!({"session_id": session, "block_id": r, "anchor_block_id": block, "ratio": RATIO})).await?;
+            r.clone()
+        }
+        (None, v) => {
+            let (anchor, ratio) = match v {
+                Some(v) => (v.clone(), 0.5),
+                None => (anchor(&window, block), RATIO),
+            };
+            let (argv, dir) = crate::leaf::argv(leaf, &target);
+            let data = json!({
+                "anchor": anchor,
+                "ratio": ratio,
+                "label": LABEL,
+                "argv": argv,
+                "cwd": dir.map(|d| d.to_string_lossy().into_owned()),
+            });
+            let script = format!(
+                r#"local d = rex.json.decode({})
+local options = {{ shell = "none", login = false, command = d.argv }}
+if type(d.cwd) == "string" then options.cwd = d.cwd end
+local _, err = rex.session.new_split{{ anchor_id = d.anchor, direction = "horizontal",
+  side = "after", ratio = d.ratio, focus = true,
+  layout = {{ block = {{ flavor = "com.superlogical.terminal.shell", label = d.label,
+    options = options }} }} }}
+rex.session.disown_block{{}}
+if err then error(err, 0) end
+return {{}}"#,
+                lua_str(&data.to_string())
+            );
+            rex.lua(&session, &script).await?;
+            let after = find_window(&rex, &session, |w| w["window_id"] == wid.as_str()).await?;
+            blocks(&after)
+                .filter(|b| b["label"] == LABEL)
+                .filter_map(|b| b["block_id"].as_str())
+                .find(|b| !before.contains(*b))
+                .context("The pane didn't open")?
+                .to_string()
+        }
+    };
+    // What showed before: kept out of sight when it's Leaf's, else closed.
+    for v in &visible {
+        let args = json!({"session_id": session, "block_id": v});
+        if kept.iter().any(|k| &k.block == v) {
+            call("session.detach_block", args).await?;
+        } else {
+            call("block.close", args).await?;
+        }
+    }
+    call(
+        "session.focus_block",
+        json!({"session_id": session, "block_id": shown}),
+    )
+    .await?;
+    kept.retain(|k| k.block != shown);
+    kept.push(Kept {
+        block: shown.clone(),
+        session: session.clone(),
+        window: wid,
+        thread,
+        id: key,
+        title,
+        used: viewer::now(),
+    });
+    let (kept, close) = viewer::prune(
+        &session,
+        kept,
+        &alive_with(&alive, &shown),
+        &windows,
+        &HashSet::from([shown]),
+    );
+    for b in close {
+        let _ = call("block.close", json!({"session_id": session, "block_id": b})).await;
+    }
+    viewer::save(&kept);
+    rex.show_on_phones(&session).await
+}
+
+fn alive_with(alive: &HashSet<String>, block: &str) -> HashSet<String> {
+    let mut alive = alive.clone();
+    alive.insert(block.to_string());
+    alive
 }
 
 /// The pane opened without terminal-browser: Enter installs it, then the pane becomes it on
