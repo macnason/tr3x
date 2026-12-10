@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Pictures an agent sends show in more places** ([#60](https://github.com/macnason/tr3x/issues/60)). An image inside a sentence or a list item draws under its line, and the words stay. Titles, `<paths with spaces>`, `%20`, `~/` and `file://` work too.
+- GIF and WebP pictures draw, converted to PNG first.
+- Threads on another machine show their pictures. tr3x fetches each one from that machine's T3, as T3's own chat does, instead of looking for the file here.
+
 ## 0.2.0
 
 - **A browser beside the thread.** **Open in Browser Pane…** (⌃⌘B) lists the thread's links and HTML previews, newest first, or takes an address you type, and opens it in [terminal-browser](https://terminal-browser.com): a real Chromium in a Rex pane on the right of the window, beside the conversation and Reply. HTML previews are live there: click, scroll, type.

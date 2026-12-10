@@ -477,20 +477,31 @@ fn markdown_with_pictures(text: &str, ctx: &Ctx) -> Vec<String> {
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
         }
-        if !in_fence && let Some((_, path)) = media::local_image(line) {
-            let pictures = picture_lines(media, &path, ctx.width.min(96));
-            if let Some(pictures) = pictures {
-                if !chunk.trim().is_empty() {
-                    lines.extend(render::markdown_with_links(&chunk, ctx.width, ctx.files).lines);
-                    lines.push(String::new());
-                }
-                chunk.clear();
-                lines.extend(pictures);
-                reserved = lines.len();
-                continue;
-            }
+        let (paths, alone) = if in_fence {
+            (Vec::new(), false)
+        } else {
+            media.pictures_in(line)
+        };
+        let pictures: Vec<String> = paths
+            .iter()
+            .filter_map(|path| picture_lines(media, path, ctx.width.min(96)))
+            .flatten()
+            .collect();
+        if pictures.is_empty() {
+            chunk.push_str(line);
+            continue;
         }
-        chunk.push_str(line);
+        // A line of only pictures becomes them; one with words keeps them, pictures under it.
+        if !alone {
+            chunk.push_str(line);
+        }
+        if !chunk.trim().is_empty() {
+            lines.extend(render::markdown_with_links(&chunk, ctx.width, ctx.files).lines);
+            lines.push(String::new());
+        }
+        chunk.clear();
+        lines.extend(pictures);
+        reserved = lines.len();
     }
     if !chunk.trim().is_empty() {
         lines.extend(render::markdown_with_links(&chunk, ctx.width, ctx.files).lines);
@@ -525,8 +536,8 @@ fn picture_sources(
                     if line.trim_start().starts_with("```") {
                         in_fence = !in_fence;
                     }
-                    if !in_fence && let Some((_, path)) = media::local_image(line) {
-                        out.push(path);
+                    if !in_fence {
+                        out.extend(media.pictures_in(line).0);
                     }
                 }
             }
@@ -1878,7 +1889,9 @@ async fn event_loop(
     let link = crate::link::thread(None, client.id(), thread_id);
     // Only the conversation forwards ports: Reply alone watches the same thread.
     let mut forwards = (role != Role::Reply).then(|| crate::forward::Forwards::of(client));
-    let mut pane = Pane::new(Media::new(client.state_dir().as_deref()), link, snap_tx);
+    let mut media = Media::new(client.state_dir().as_deref());
+    media.remote = !client.is_local();
+    let mut pane = Pane::new(media, link, snap_tx);
     pane.folder = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -2400,6 +2413,13 @@ async fn event_loop(
                     }
                 });
             }
+            for source in pane.media.fetches() {
+                let (tx, client) = (pane.snapshots.clone(), client.clone());
+                let thread_id = thread_id.to_string();
+                tokio::spawn(async move {
+                    let _ = tx.send(media::fetch(client, thread_id, source).await);
+                });
+            }
             files_checked = tokio::time::Instant::now();
         }
         // A frame that cleared the screen needs Reply again; any frame, the cursor back in the
@@ -2824,6 +2844,34 @@ mod tests {
             lines.len() - at > rows,
             "every row the picture covers is printed"
         );
+    }
+
+    #[test]
+    fn pictures_inside_a_line_draw_under_it_and_keep_its_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("in line.png");
+        image::RgbaImage::new(64, 64).save(&png).unwrap();
+        let media = Media::new(None);
+        let embeds = HashMap::new();
+        let ctx = Ctx {
+            width: 80,
+            frame: 0,
+            offset: 0,
+            embeds: &embeds,
+            media: Some(&media),
+            link: "",
+            files: &crate::link::FileLinks::default(),
+        };
+        let encoded = png.display().to_string().replace(' ', "%20");
+        for text in [
+            format!("- The shot: ![shot]({encoded})\n- next\n"),
+            format!("See ![shot](<{}> \"title\") here\n", png.display()),
+        ] {
+            let lines = markdown_with_pictures(&text, &ctx);
+            let at = lines.iter().position(|l| l.contains("\x1b_G")).unwrap();
+            let words = crate::render::strip_ansi(&lines[..at].join("\n"));
+            assert!(words.contains("shot"), "{words}");
+        }
     }
 
     #[tokio::test]
