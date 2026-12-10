@@ -291,6 +291,12 @@ impl Media {
         (out, alone)
     }
 
+    /// How many pictures arrived after a draw: snapshots and fetched files. A change ranks
+    /// the pictures again.
+    pub fn arrived(&self) -> usize {
+        self.snapshots.len() + self.fetched.values().filter(|p| p.is_some()).count()
+    }
+
     /// The pictures to fetch from the thread's machine, each asked for once.
     pub fn fetches(&mut self) -> Vec<String> {
         let wanted = std::mem::take(self.wanted.get_mut());
@@ -366,7 +372,7 @@ impl Media {
             if sharp.contains(&path) {
                 continue;
             }
-            let Some((w, h)) = png_size(&path).or_else(|| jpeg_size(&path)) else {
+            let Some((w, h, _)) = image_size(&path) else {
                 continue;
             };
             let scale = (1536.0 / w as f64).min(1920.0 / h as f64).min(1.0);
@@ -383,19 +389,7 @@ impl Media {
     /// The terminal reads the file itself, so nothing large goes through the pty. None for a
     /// picture bigger than a pane holds.
     pub fn picture(&self, path: &Path, cols: usize) -> Option<(String, usize)> {
-        let (w, h, drawable) = match png_size(path).or_else(|| jpeg_size(path)) {
-            Some((w, h)) => (w, h, true),
-            // GIF, WebP and the rest the terminal can't read draw from a PNG made of them.
-            None => {
-                let (w, h) = image::ImageReader::open(path)
-                    .ok()?
-                    .with_guessed_format()
-                    .ok()?
-                    .into_dimensions()
-                    .ok()?;
-                (w, h, false)
-            }
-        };
+        let (w, h, drawable) = image_size(path)?;
         if w == 0 || h == 0 {
             return None;
         }
@@ -670,6 +664,21 @@ fn jpeg_size(path: &Path) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
+/// A picture's size, and whether the terminal reads it as it is (PNG or JPEG). GIF, WebP and
+/// the rest draw from a PNG made of them.
+fn image_size(path: &Path) -> Option<(u32, u32, bool)> {
+    if let Some((w, h)) = png_size(path).or_else(|| jpeg_size(path)) {
+        return Some((w, h, true));
+    }
+    let (w, h) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some((w, h, false))
+}
+
 /// The images a Markdown line names, as paths (`/abs`, or `~/` for the home folder), and
 /// whether the line is nothing but them. URLs and relative paths are left out.
 pub fn line_images(line: &str) -> (Vec<String>, bool) {
@@ -712,7 +721,12 @@ fn image_path(destination: &str) -> Option<String> {
     if !(raw.starts_with('/') || raw.starts_with("~/")) || raw.starts_with("//") {
         return None;
     }
-    let raw = raw.split(['?', '#']).next()?;
+    // A file URL's query or fragment isn't the file's; a bare path keeps a `#` in its name.
+    let raw = if destination.starts_with("file://") {
+        raw.split(['?', '#']).next()?
+    } else {
+        raw
+    };
     let mut decoded = Vec::new();
     let mut bytes = raw.bytes();
     while let Some(byte) = bytes.next() {
@@ -847,6 +861,10 @@ mod tests {
         assert_eq!(
             line_images("1. Here ![a](file:///tmp/x.png) it is"),
             (vec!["/tmp/x.png".to_string()], false)
+        );
+        assert_eq!(
+            line_images("![a](</tmp/shot #2.png>)"),
+            (vec!["/tmp/shot #2.png".to_string()], true)
         );
         assert_eq!(line_images("![a](https://x.dev/a.png)"), (vec![], false));
         assert_eq!(line_images("![a](shots/a.png)"), (vec![], false));

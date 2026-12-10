@@ -101,7 +101,7 @@ struct Pane {
     limit: String,
     files: crate::link::FileLinks,
     display: Option<std::sync::Arc<Display>>,
-    /// What the pictures were last ranked for: the display's sequence and snapshot count.
+    /// What the pictures were last ranked for: the display's sequence and pictures arrived.
     ranked: Option<(u64, usize)>,
     live: Vec<String>,
     /// The folder last reported with OSC 7, empty for none.
@@ -1355,7 +1355,7 @@ impl Pane {
                 self.media.ask(embed, self.snapshots.clone());
             }
         }
-        let ranked = Some((display.sequence, self.media.snapshots.len()));
+        let ranked = Some((display.sequence, self.media.arrived()));
         if self.ranked != ranked {
             self.ranked = ranked;
             let sources = picture_sources(blocks, embeds, &self.media);
