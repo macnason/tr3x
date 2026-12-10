@@ -439,7 +439,7 @@ pub(crate) async fn confirm() -> bool {
 }
 
 /// The pull request a thread is linked to: an open one, else the one linked last.
-fn linked(thread: &Value) -> Option<&Value> {
+pub(crate) fn linked(thread: &Value) -> Option<&Value> {
     let prs = thread["pullRequests"].as_array()?;
     prs.iter()
         .filter(|pr| pr["snapshot"]["state"] == "open")

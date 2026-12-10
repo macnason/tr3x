@@ -68,6 +68,10 @@ access. `tr3x doctor` says whether it found one.
 
 ## The browser pane
 
+With [Leaf](https://github.com/DeepanshuMishraa/leaf) installed on a Mac, the pane runs Leaf
+instead: Apple's WebKit for pages, and Leaf's readers for files, diffs and pull requests, which
+it reads with your `git` and `gh`. tr3x never installs Leaf and passes it no tokens.
+
 The browser pane runs [terminal-browser](https://terminal-browser.com), a full Chromium, on the
 machine Rex's server runs on. It opens only what you pick or type, and only web addresses and
 local files. A page there can reach what that machine can, `localhost` and your tailnet

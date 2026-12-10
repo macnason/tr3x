@@ -187,8 +187,22 @@ machine it's paired with, and draws what T3 says into one Rex session.
 
 ## The browser pane
 
+- With Leaf installed, on macOS, the pane runs Leaf (`TR3X_BROWSER=terminal-browser` keeps
+  terminal-browser). The picker lists the thread's links, HTML previews and the paths to
+  Markdown, PDF, Office files and pictures in its messages; its changes (`leaf diff --branch` in
+  its worktree or project folder); its linked pull request (`leaf pr`); and, once
+  `leaf sim install` has turned simulators on, a booted simulator or Leaf's first iPhone. It
+  sorts by where the conversation last touched each: a mention, a preview, the last file edit
+  for the changes, the last mention of the pull request. The simulator comes last.
+- One Leaf pane shows per window. Picking something else opens it beside that pane and then
+  detaches the old one (`session.detach_block`): it keeps running out of sight. Picking it again
+  puts it back (`session.move_block`) as it was. Each window keeps its last four; the oldest
+  past that closes, and a closed window's are closed with it. `viewer.json` in the state
+  directory remembers which pane shows what. The picker lists them first, the one showing marked
+  Showing, the rest Open. Leaf's browser takes no address once running, so a new page is a new
+  pane. The pane gets a full `PATH`, since Leaf runs `git` and `gh`.
 - Rex opens a clicked link on the device that clicks it and doesn't tell tr3x, so a click can't
-  reach the pane. **Open in Browser Pane…** (⌃⌘B) and `/browse` do it instead. The picker lists
+  reach the pane. **Open…** (⌃⌘B) and `/browse` do it instead. The picker lists
   the thread's last 40 links and HTML previews, newest first, each once, skipping tool output;
   previews only where T3 keeps their pages on this machine. It also takes a typed address.
 - The pane splits off the right of the window's whole layout, so it runs full height beside the

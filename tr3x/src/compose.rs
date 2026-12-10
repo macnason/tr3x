@@ -1555,8 +1555,8 @@ impl Composer {
                     let _ = tx.send(done);
                 });
             }
-            // The address given, else the thread's newest link or HTML preview, in
-            // terminal-browser on the right of the window.
+            // The address or path given, else the thread's newest link, HTML preview or
+            // document, beside the thread: in Leaf, else terminal-browser.
             "browse" => {
                 let newest = || {
                     let state = self.state.as_ref()?;
@@ -1570,11 +1570,26 @@ impl Composer {
                 };
                 match (std::env::var("REX_BLOCK"), url) {
                     (Err(_), _) => self.note("Run this in Rex", true),
-                    (_, None) => self.note("No links here yet: /browse an address", true),
+                    (_, None) => self.note("Nothing here yet: /browse an address or path", true),
                     (Ok(block), Some(url)) => self.spawn(async move {
                         crate::browse::open(&block, &url).await?;
                         Ok(String::new())
                     }),
+                }
+            }
+            // The thread's changes, or a simulator, in Leaf beside the thread.
+            "diff" | "sim" => {
+                let key = self.thread_key();
+                let (kind, missing) = match name {
+                    "diff" => ("diff:", "This thread's folder isn't a git repository here"),
+                    _ => ("sim:", "No simulator yet: run `leaf sim install`"),
+                };
+                match std::env::var("REX_BLOCK") {
+                    Ok(block) => self.spawn(async move {
+                        crate::browse::open_kind(&block, &key, kind, missing).await?;
+                        Ok(String::new())
+                    }),
+                    Err(_) => self.note("Run this in Rex", true),
                 }
             }
             "pr" if matches!(arg, "" | "create") => {

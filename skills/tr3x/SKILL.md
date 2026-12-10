@@ -1,6 +1,6 @@
 ---
 name: tr3x
-description: Install, check, fix and drive tr3x, which shows T3 Code threads as tabs in the Rex terminal, on a Mac or Linux. Use when the user mentions tr3x, or the T3 Code session in Rex; asks to set it up, why a thread's tab is missing or wrong, to pair another machine, to change chat width, Reply placement or sessions; or wants a T3 thread settled, snoozed, pinned, renamed, forked, stopped, opened in T3, its pull request shown, or a link opened in the browser pane.
+description: Install, check, fix and drive tr3x, which shows T3 Code threads as tabs in the Rex terminal, on a Mac or Linux. Use when the user mentions tr3x, or the T3 Code session in Rex; asks to set it up, why a thread's tab is missing or wrong, to pair another machine, to change chat width, Reply placement or sessions; or wants a T3 thread settled, snoozed, pinned, renamed, forked, stopped, opened in T3, its pull request shown, or a link, document, diff or simulator opened beside the thread.
 ---
 
 # tr3x
@@ -109,7 +109,9 @@ Thread actions take `--thread <env/thread>` or a thread id on this Mac. Inside a
 
 ## When the browser pane won't open
 
-It needs terminal-browser. `tr3x doctor` says whether it's there; Enter in the pane installs
+On a Mac with Leaf (`curl -fsSL https://leaf.dipxsy.app | sh`), the pane runs Leaf, and shows
+documents, diffs (`/diff`), pull requests and simulators (`/sim`, after `leaf sim install`) too.
+Without Leaf, it needs terminal-browser. `tr3x doctor` says whether it's there; Enter in the pane installs
 it, or `curl -fsSL https://terminal-browser.sh/install | bash` (`brew install terminal-browser`
 on a Mac).
 

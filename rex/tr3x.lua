@@ -409,20 +409,20 @@ rex.action{
   run = function(ctx) tr3x({}, { "reopen", "--client", ctx.client_id }) end,
 }
 
--- One of the thread's links or HTML previews, or an address typed in, in terminal-browser on
--- the right of the thread's window. Rex opens a clicked link on the device it's clicked on and
+-- The thread's changes, pull request, simulator, links, HTML previews and documents, or an
+-- address or path typed in, beside the thread: in Leaf, else terminal-browser. Rex opens a clicked link on the device it's clicked on and
 -- doesn't tell tr3x, so this is how a link gets to the pane.
 rex.action{
   name = "t3_browse",
-  title = "Open in Browser Pane…",
+  title = "Open…",
   category = "T3 Code",
-  keywords = "t3 browser web link url preview html embed localhost",
+  keywords = "t3 browser web link url preview html embed localhost leaf pdf markdown document diff changes pull request simulator",
   run = function(ctx)
     if not ctx.block_id then error(NO_THREAD, 0) end
     local old_rex = "Update Rex to pick a link; Reply's /browse takes one"
     if not native() then error(old_rex, 0) end
-    local pick, why = rex.ui.pick{ title = "Open in Browser Pane", allow_other = true,
-      placeholder = "Filter links, or type an address", confirm = "Open",
+    local pick, why = rex.ui.pick{ title = "Open", allow_other = true,
+      placeholder = "Filter, or type an address or path", confirm = "Open",
       items = items({ "links", "--block", ctx.block_id }) }
     if pick == nil then
       if unasked(why) then error(old_rex, 0) end

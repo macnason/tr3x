@@ -806,6 +806,24 @@ pub async fn doctor() -> Result<()> {
         );
     }
 
+    if crate::leaf::usable().is_some() {
+        step(
+            true,
+            "Leaf",
+            "beside the thread: pages, documents, diffs, simulators",
+        );
+    } else if cfg!(target_os = "macos") {
+        mark(
+            Mark::Warn,
+            "No Leaf",
+            "pages open in terminal-browser; nothing else beside",
+        );
+        println!(
+            "  Optional, for documents, diffs, pull requests and simulators beside a thread: `{}`.",
+            crate::leaf::INSTALL
+        );
+    }
+
     if crate::browse::program().is_some() {
         step(true, "terminal-browser", "for the browser pane");
     } else {
