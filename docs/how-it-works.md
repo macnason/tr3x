@@ -179,6 +179,9 @@ machine it's paired with, and draws what T3 says into one Rex session.
 - Markdown renders to ANSI with only the terminal's 16 colours, so it follows any light or dark
   theme. Code is syntax-highlighted; links are OSC 8.
 - Pictures draw with kitty graphics, by file path (`t=f`), so the terminal reads the file itself.
+  Under WSL, whose Rex is a Windows program that can't open a Linux path, they go as data
+  instead (`t=d`, base64 in 4096-byte chunks, always PNG); `TR3X_PICTURES=direct` or `file`
+  picks either.
   Any image a line of an agent's message names by absolute or `~/` path draws: a line of only
   pictures becomes them, and one with words keeps them and draws its pictures under it. Formats
   other than PNG and JPEG draw from a PNG made of them. A thread on another machine names that

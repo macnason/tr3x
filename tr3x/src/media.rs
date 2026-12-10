@@ -127,6 +127,9 @@ pub struct Media {
     sharp: HashSet<PathBuf>,
     /// The thread runs on another machine: its pictures are fetched from its T3.
     pub remote: bool,
+    /// The terminal can't read this machine's files, so pictures go to it as data: under WSL,
+    /// where Rex runs on Windows, or with `TR3X_PICTURES=direct`.
+    pub direct: bool,
     /// Pictures fetched from the thread's machine, by the path a message names; None while
     /// asked or after it failed.
     fetched: HashMap<String, Option<PathBuf>>,
@@ -191,6 +194,7 @@ impl Media {
             held: RefCell::default(),
             sharp: HashSet::new(),
             remote: false,
+            direct: direct_pictures(),
             fetched: HashMap::new(),
             wanted: RefCell::default(),
         }
@@ -390,6 +394,8 @@ impl Media {
     /// picture bigger than a pane holds.
     pub fn picture(&self, path: &Path, cols: usize) -> Option<(String, usize)> {
         let (w, h, drawable) = image_size(path)?;
+        // Sent as data, only PNG is sure to be read: JPEG goes through a PNG too.
+        let drawable = drawable && !(self.direct && png_size(path).is_none());
         if w == 0 || h == 0 {
             return None;
         }
@@ -405,6 +411,13 @@ impl Media {
         if bytes > PICTURE_BUDGET {
             return None;
         }
+        // A terminal that can't read this machine's files gets the picture itself.
+        let data = match self.direct {
+            true => {
+                Some(base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).ok()?))
+            }
+            false => None,
+        };
         // Room for it, freeing the oldest pictures. Their rows stay, blank.
         let mut seq = String::new();
         let mut held = self.held.borrow_mut();
@@ -418,13 +431,29 @@ impl Media {
         let id = held.next_id;
         held.pictures.push_back((id, bytes));
         held.bytes += bytes;
-        let name =
-            base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes());
-        // i= its own id, so it can be freed. f=100 PNG (the terminal sniffs JPEG too), t=f a
-        // file, C=1 leave the cursor alone, q=2 quiet.
-        seq.push_str(&format!(
-            "\x1b_Ga=T,i={id},f=100,t=f,c={cols},r={rows},C=1,q=2;{name}\x1b\\"
-        ));
+        // i= its own id, so it can be freed. f=100 PNG (the terminal sniffs JPEG too), C=1
+        // leave the cursor alone, q=2 quiet.
+        let keys = format!("a=T,i={id},f=100,c={cols},r={rows},C=1,q=2");
+        match data {
+            // t=d the picture itself, in chunks of 4096, m=1 while more follow.
+            Some(data) => {
+                let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
+                for (n, chunk) in chunks.iter().enumerate() {
+                    let more = u8::from(n + 1 < chunks.len());
+                    let chunk = std::str::from_utf8(chunk).unwrap_or_default();
+                    match n {
+                        0 => seq.push_str(&format!("\x1b_G{keys},t=d,m={more};{chunk}\x1b\\")),
+                        _ => seq.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\")),
+                    }
+                }
+            }
+            // t=f a file the terminal reads.
+            None => {
+                let name = base64::engine::general_purpose::STANDARD
+                    .encode(path.to_string_lossy().as_bytes());
+                seq.push_str(&format!("\x1b_G{keys},t=f;{name}\x1b\\"));
+            }
+        }
         Some((seq, rows))
     }
 
@@ -662,6 +691,20 @@ fn jpeg_size(path: &Path) -> Option<(u32, u32)> {
         return None;
     }
     reader.into_dimensions().ok()
+}
+
+/// Whether pictures go to the terminal as data instead of a path: `TR3X_PICTURES=direct` or
+/// `file` says, else WSL, whose Rex is a Windows program that can't open a Linux path.
+fn direct_pictures() -> bool {
+    match std::env::var("TR3X_PICTURES").as_deref() {
+        Ok("direct") => true,
+        Ok("file") => false,
+        _ => {
+            std::env::var_os("WSL_DISTRO_NAME").is_some()
+                || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .is_ok_and(|r| r.to_ascii_lowercase().contains("microsoft"))
+        }
+    }
 }
 
 /// A picture's size, and whether the terminal reads it as it is (PNG or JPEG). GIF, WebP and
@@ -916,6 +959,55 @@ mod tests {
         let size = png_size(&path).or_else(|| jpeg_size(&path));
         println!("{} {size:?}", path.display());
         assert!(size.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_cant_read_files_gets_the_picture_as_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = Media::new(None);
+        media.cache = dir.path().join("cache");
+        media.direct = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        media.listen(tx);
+        let source = dir.path().join("big.png");
+        image::RgbaImage::from_fn(300, 200, |x, y| {
+            let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+            image::Rgba([n as u8, (n >> 8) as u8, (n >> 16) as u8, 255])
+        })
+        .save(&source)
+        .unwrap();
+        // The newest, sharp picture draws from the file itself.
+        media.rank([source.clone()].into_iter());
+        let (seq, _) = media.picture(&source, 40).unwrap();
+        assert!(!seq.contains("t=f"));
+        let chunks: Vec<&str> = seq.split("\x1b_G").filter(|c| !c.is_empty()).collect();
+        assert!(chunks.len() > 1, "split into chunks");
+        assert!(chunks[0].contains("t=d,m=1;"));
+        assert!(chunks.last().unwrap().starts_with("m=0;"));
+        let data: String = chunks
+            .iter()
+            .map(|c| c.split_once(';').unwrap().1.trim_end_matches("\x1b\\"))
+            .collect();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert_eq!(png, std::fs::read(&source).unwrap());
+        // JPEG goes as a PNG made of it.
+        let jpeg = dir.path().join("a.jpg");
+        image::RgbImage::new(40, 30).save(&jpeg).unwrap();
+        media.rank([jpeg.clone()].into_iter());
+        assert!(media.picture(&jpeg, 40).is_none());
+        let ready = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(media.ready(ready));
+        let (seq, _) = media.picture(&jpeg, 40).unwrap();
+        let data = seq.split_once(';').unwrap().1.trim_end_matches("\x1b\\");
+        let sent = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert!(sent.starts_with(b"\x89PNG"));
     }
 
     #[test]

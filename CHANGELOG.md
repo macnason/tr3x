@@ -4,6 +4,7 @@
 
 - **Pictures an agent sends show in more places** ([#60](https://github.com/macnason/tr3x/issues/60)). An image inside a sentence or a list item draws under its line, and the words stay. Titles, `<paths with spaces>`, `%20`, `~/` and `file://` work too.
 - GIF and WebP pictures draw, converted to PNG first.
+- Pictures draw under WSL, where Rex runs on Windows and can't open a Linux path: tr3x sends the picture itself instead of its path. `TR3X_PICTURES=direct` does the same anywhere, and `TR3X_PICTURES=file` turns it off.
 - Threads on another machine show their pictures. tr3x fetches each one from that machine's T3, as T3's own chat does, instead of looking for the file here.
 
 ## 0.2.0
