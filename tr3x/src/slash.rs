@@ -318,17 +318,55 @@ fn is_amount(word: &str) -> bool {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// The folder snapshots asked of T3, by provider instance and folder, when each was asked,
-/// and a count that goes up with each answer.
+type SnapshotKey = (String, String);
+
+/// The folder snapshots asked of T3, by provider instance and folder: each with the count it
+/// arrived at, and when each folder may be asked again.
 #[derive(Default)]
 struct Snapshots {
-    held: HashMap<(String, String), Value>,
-    asked: HashMap<(String, String), std::time::Instant>,
+    held: HashMap<SnapshotKey, (Value, u64)>,
+    next: HashMap<SnapshotKey, std::time::Instant>,
     count: u64,
 }
 
+impl Snapshots {
+    fn version(&self, key: &SnapshotKey) -> u64 {
+        self.held.get(key).map_or(0, |(_, v)| *v)
+    }
+}
+
+/// Times a folder is asked again while its provider is still loading or the call fails.
+const SNAPSHOT_TRIES: usize = 10;
+
 fn is_pending(snapshot: &Value) -> bool {
     snapshot["slashCommandsPending"] == true || snapshot["modelsPending"] == true
+}
+
+/// The folder's snapshot in a `server.refreshProviders` answer.
+fn snapshot_in(answer: &Value, (instance, cwd): &SnapshotKey) -> Option<Value> {
+    models::providers(answer)
+        .iter()
+        .find(|p| p["instanceId"].as_str() == Some(instance))?["workspaceSnapshots"]
+        .as_array()?
+        .iter()
+        .find(|s| s["cwd"].as_str() == Some(cwd))
+        .cloned()
+}
+
+/// Whether the config already lists the provider's skills, as T3 before 0.1.15 sends them, so
+/// there's no need to ask for the folder's.
+fn config_has_skills(config: &Value, instance: &str, cwd: &str) -> bool {
+    let has = |v: &Value| v["skills"].as_array().is_some_and(|s| !s.is_empty());
+    models::providers(config)
+        .iter()
+        .find(|p| p["instanceId"].as_str() == Some(instance))
+        .is_some_and(|p| {
+            has(p)
+                || p["workspaceSnapshots"].as_array().is_some_and(|all| {
+                    all.iter()
+                        .any(|s| s["cwd"].as_str() == Some(cwd) && has(s) && !is_pending(s))
+                })
+        })
 }
 
 /// What `@` last found: the folder and words it searched for, the paths, and a count that
@@ -411,9 +449,9 @@ fn instance(thread: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// `entries`, with `fetched`, the snapshot asked of T3 for the thread's folder, standing in
-/// when the config holds none: T3 keeps skills in the folder's snapshot and sends it only to
-/// a client that asks.
+/// `entries`, with `fetched`, the snapshot asked of T3 for the thread's folder, winning over
+/// the config's, which it is newer than: T3 keeps skills in the folder's snapshot and sends it
+/// only to a client that asks.
 fn entries_with(
     config: &Value,
     thread: &Value,
@@ -429,14 +467,13 @@ fn entries_with(
     else {
         return out;
     };
-    let snapshot = cwd(thread, roots)
-        .and_then(|cwd| {
-            provider["workspaceSnapshots"]
-                .as_array()?
-                .iter()
-                .find(|s| s["cwd"].as_str() == Some(cwd))
-        })
-        .or(fetched);
+    let snapshot = fetched.or_else(|| {
+        let cwd = cwd(thread, roots)?;
+        provider["workspaceSnapshots"]
+            .as_array()?
+            .iter()
+            .find(|s| s["cwd"].as_str() == Some(cwd))
+    });
     let list = |field: &str| -> Vec<Value> {
         snapshot
             .and_then(|s| s[field].as_array())
@@ -772,56 +809,73 @@ impl Slash {
 
     /// Asks T3 for the skills and commands of the thread's folder, as its own client does:
     /// `server.getConfig` carries none of a folder's skills until a client has asked.
-    fn refresh(&mut self, thread: &Value) {
+    /// Skipped when the config already lists skills, as T3 before 0.1.15 sends them.
+    fn refresh(&mut self, thread: &Value, config: Option<&Value>) {
         let Some((client, wake)) = self.searcher.clone() else {
             return;
         };
-        let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
-        let (instance, Some(cwd)) = (instance(thread), cwd(thread, &roots)) else {
+        let Some(key) = self.key_for(thread) else {
             return;
         };
-        if instance.is_empty() {
+        if config.is_some_and(|c| config_has_skills(c, &key.0, &key.1)) {
             return;
         }
-        let key = (instance.to_string(), cwd.to_string());
-        let snapshots = self.snapshots.clone();
         {
-            let Ok(mut held) = snapshots.lock() else {
+            let Ok(mut held) = self.snapshots.lock() else {
                 return;
             };
-            let wait = if held.held.get(&key).is_some_and(is_pending) {
-                SNAPSHOT_PENDING
-            } else {
-                SNAPSHOT_STALE
-            };
-            if held.asked.get(&key).is_some_and(|at| at.elapsed() < wait) {
+            let now = std::time::Instant::now();
+            if held.next.get(&key).is_some_and(|at| now < *at) {
                 return;
             }
-            held.asked.insert(key.clone(), std::time::Instant::now());
+            // Held off while the call is out; the task sets when to ask next.
+            held.next.insert(key.clone(), now + SNAPSHOT_STALE);
         }
+        // Dropped with the client: a task for an old one stops writing.
+        let snapshots = Arc::downgrade(&self.snapshots);
         tokio::spawn(async move {
             let payload = json!({"instanceId": key.0, "cwd": key.1});
-            let Ok(answer) = client.call("server.refreshProviders", payload).await else {
-                return;
-            };
-            let snapshot = models::providers(&answer)
-                .iter()
-                .find(|p| p["instanceId"].as_str() == Some(key.0.as_str()))
-                .and_then(|p| p["workspaceSnapshots"].as_array())
-                .and_then(|all| {
-                    all.iter()
-                        .find(|s| s["cwd"].as_str() == Some(key.1.as_str()))
-                })
-                .cloned();
-            if let Some(snapshot) = snapshot
+            for _ in 0..SNAPSHOT_TRIES {
+                let answer = client
+                    .call("server.refreshProviders", payload.clone())
+                    .await;
+                let snapshot = answer.ok().and_then(|a| snapshot_in(&a, &key));
+                let Some(snapshots) = snapshots.upgrade() else {
+                    return;
+                };
+                let pending = snapshot.as_ref().is_none_or(is_pending);
+                if let Some(snapshot) = snapshot {
+                    let Ok(mut held) = snapshots.lock() else {
+                        return;
+                    };
+                    held.count += 1;
+                    let count = held.count;
+                    held.held.insert(key.clone(), (snapshot, count));
+                    drop(held);
+                    wake();
+                }
+                if !pending {
+                    return;
+                }
+                drop(snapshots);
+                tokio::time::sleep(SNAPSHOT_PENDING).await;
+            }
+            // Still loading or failing: let the next render ask again soon.
+            if let Some(snapshots) = snapshots.upgrade()
                 && let Ok(mut held) = snapshots.lock()
             {
-                held.held.insert(key, snapshot);
-                held.count += 1;
-                drop(held);
-                wake();
+                held.next
+                    .insert(key, std::time::Instant::now() + SNAPSHOT_PENDING);
             }
         });
+    }
+
+    /// The provider instance and folder a thread's snapshot is held under.
+    fn key_for(&self, thread: &Value) -> Option<SnapshotKey> {
+        let roots = self.roots.lock().ok()?;
+        let instance = instance(thread);
+        let cwd = cwd(thread, &roots)?;
+        (!instance.is_empty()).then(|| (instance.to_string(), cwd.to_string()))
     }
 
     fn stop_search(&mut self) {
@@ -987,13 +1041,24 @@ impl Slash {
         } else {
             self.at_cwd = None;
             if let Some(thread) = thread {
-                self.refresh(thread);
+                self.refresh(thread, config);
             }
-            let loaded = self.snapshots.lock().map_or(0, |s| s.count);
+            let key = thread.and_then(|t| self.key_for(t));
+            let (loaded, fetched) = key
+                .as_ref()
+                .and_then(|k| {
+                    let held = self.snapshots.lock().ok()?;
+                    Some((held.version(k), held.held.get(k).map(|(s, _)| s.clone())))
+                })
+                .unwrap_or_default();
             if self.open.as_ref() == Some(&q) && self.loaded == loaded {
                 return;
             }
             self.stop_search();
+            // The same menu, rebuilt for a snapshot that arrived: keep the row picked.
+            let keep = (self.open.as_ref() == Some(&q))
+                .then(|| self.selected().map(|e| (e.kind, e.name.clone())))
+                .flatten();
             if self.loaded != loaded
                 || self
                     .open
@@ -1003,13 +1068,7 @@ impl Slash {
                 self.loaded = loaded;
                 let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
                 self.entries = match (config, thread) {
-                    (Some(c), Some(t)) => {
-                        let fetched = cwd(t, &roots).and_then(|cwd| {
-                            let key = (instance(t).to_string(), cwd.to_string());
-                            self.snapshots.lock().ok()?.held.get(&key).cloned()
-                        });
-                        entries_with(c, t, &roots, caps, fetched.as_ref())
-                    }
+                    (Some(c), Some(t)) => entries_with(c, t, &roots, caps, fetched.as_ref()),
                     _ => entries(&Value::Null, &Value::Null, &roots, caps),
                 };
                 if self.no_rex {
@@ -1019,12 +1078,29 @@ impl Slash {
                     self.entries.retain(|e| e.kind == Kind::Skill);
                 }
             }
-            if q.0 == 0 || (q.1 == '$' && q.2.is_empty()) {
+            let ranked = if q.0 == 0 || (q.1 == '$' && q.2.is_empty()) {
                 rank(&self.entries, &q.2)
             } else {
                 rank_inline(&self.entries, &q.2)
+            };
+            if let Some((kind, name)) = keep {
+                self.build(ranked, q);
+                if let Some(at) = self.menu.items.iter().position(|i| {
+                    i.id.parse::<usize>()
+                        .ok()
+                        .and_then(|i| self.entries.get(i))
+                        .is_some_and(|e| e.kind == kind && e.name == name)
+                }) {
+                    self.menu.selected = at;
+                }
+                return;
             }
+            ranked
         };
+        self.build(ranked, q);
+    }
+
+    fn build(&mut self, ranked: Vec<usize>, q: (usize, char, String)) {
         let items = ranked
             .into_iter()
             .map(|i| {
@@ -1260,6 +1336,87 @@ mod tests {
         });
         let e = entries_with(&config, &t, &roots, &Value::Null, Some(&fetched));
         assert_eq!(skills(&e), ["pdf", "xlsx"]);
+
+        // A fetched snapshot is newer than the config's, even one for the same folder.
+        config["providers"][0]["workspaceSnapshots"] =
+            json!([{"cwd": "/other", "slashCommandsPending": true, "skills": []}]);
+        let e = entries_with(&config, &t, &roots, &Value::Null, Some(&fetched));
+        assert_eq!(skills(&e), ["pdf", "xlsx"]);
+    }
+
+    #[test]
+    fn reads_the_folders_snapshot_from_a_refresh_answer() {
+        let answer = json!({"providers": [
+            {"instanceId": "codex", "workspaceSnapshots": [{"cwd": "/repo", "skills": []}]},
+            {"instanceId": "claude", "workspaceSnapshots": [
+                {"cwd": "/elsewhere", "skills": []},
+                {"cwd": "/repo", "skills": [{"name": "pdf"}]}
+            ]}
+        ]});
+        let key = ("claude".to_string(), "/repo".to_string());
+        assert_eq!(
+            snapshot_in(&answer, &key).unwrap()["skills"][0]["name"],
+            "pdf"
+        );
+        let missing = ("claude".to_string(), "/nope".to_string());
+        assert!(snapshot_in(&answer, &missing).is_none());
+        assert!(snapshot_in(&Value::Null, &key).is_none());
+    }
+
+    /// T3 before 0.1.15 sends skills in the config: no need to ask, and no re-probing it.
+    #[test]
+    fn asks_only_when_the_config_has_no_skills() {
+        let mut config = config();
+        assert!(config_has_skills(&config, "claude", "/repo"));
+        config["providers"][0]["skills"] = json!([]);
+        assert!(config_has_skills(&config, "claude", "/repo"));
+        assert!(!config_has_skills(&config, "claude", "/other"));
+        config["providers"][0]["workspaceSnapshots"][0]["slashCommandsPending"] = json!(true);
+        assert!(!config_has_skills(&config, "claude", "/repo"));
+        assert!(!config_has_skills(&config, "codex", "/repo"));
+    }
+
+    #[test]
+    fn a_snapshot_arriving_rebuilds_the_open_menu_and_keeps_the_row_picked() {
+        let mut config = config();
+        config["providers"][0]["workspaceSnapshots"] = json!([]);
+        config["providers"][0]["skills"] = json!([]);
+        let t = thread(None);
+        let mut s = Slash::for_new(&[json!({"id": "p", "workspaceRoot": "/other"})]);
+        let mut ed = typed("$");
+        s.sync(&ed, Some(&config), Some(&t), &Value::Null);
+        assert!(s.menu.items.is_empty());
+
+        let arrive = |s: &Slash, cwd: &str, skills: Value| {
+            let mut held = s.snapshots.lock().unwrap();
+            held.count += 1;
+            let count = held.count;
+            let key = ("claude".to_string(), cwd.to_string());
+            held.held
+                .insert(key, (json!({"cwd": cwd, "skills": skills}), count));
+        };
+        let skill = |name: &str| json!({"name": name, "enabled": true});
+        arrive(&s, "/other", json!([skill("alpha"), skill("beta")]));
+        s.sync(&ed, Some(&config), Some(&t), &Value::Null);
+        assert_eq!(s.menu.items.len(), 2);
+        s.key(&mut ed, press(KeyCode::Down));
+        assert_eq!(s.selected().unwrap().name, "beta");
+
+        // Another folder's answer leaves the menu as it is.
+        arrive(&s, "/elsewhere", json!([skill("gamma")]));
+        s.sync(&ed, Some(&config), Some(&t), &Value::Null);
+        assert_eq!(s.menu.items.len(), 2);
+        assert_eq!(s.selected().unwrap().name, "beta");
+
+        // This folder's adds a row above the picked one; the pick stays.
+        arrive(
+            &s,
+            "/other",
+            json!([skill("aardvark"), skill("alpha"), skill("beta")]),
+        );
+        s.sync(&ed, Some(&config), Some(&t), &Value::Null);
+        assert_eq!(s.menu.items.len(), 3);
+        assert_eq!(s.selected().unwrap().name, "beta");
     }
 
     #[test]
