@@ -33,6 +33,11 @@ const ROWS: usize = 8;
 const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 const SEARCH_LIMIT: usize = 80;
 
+/// T3's client asks again for a folder's skills and commands after five minutes, or sooner
+/// while the provider is still loading them.
+const SNAPSHOT_STALE: std::time::Duration = std::time::Duration::from_secs(300);
+const SNAPSHOT_PENDING: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// One of tr3x's own commands, run in Reply.
@@ -313,6 +318,19 @@ fn is_amount(word: &str) -> bool {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// The folder snapshots asked of T3, by provider instance and folder, when each was asked,
+/// and a count that goes up with each answer.
+#[derive(Default)]
+struct Snapshots {
+    held: HashMap<(String, String), Value>,
+    asked: HashMap<(String, String), std::time::Instant>,
+    count: u64,
+}
+
+fn is_pending(snapshot: &Value) -> bool {
+    snapshot["slashCommandsPending"] == true || snapshot["modelsPending"] == true
+}
+
 /// What `@` last found: the folder and words it searched for, the paths, and a count that
 /// goes up with each answer.
 #[derive(Default)]
@@ -383,23 +401,42 @@ pub fn entries(
     roots: &HashMap<String, String>,
     caps: &Value,
 ) -> Vec<Entry> {
-    let mut out = ours(caps);
-    let instance = thread["modelSelection"]["instanceId"]
+    entries_with(config, thread, roots, caps, None)
+}
+
+fn instance(thread: &Value) -> &str {
+    thread["modelSelection"]["instanceId"]
         .as_str()
         .or(thread["providerInstanceId"].as_str())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `entries`, with `fetched`, the snapshot asked of T3 for the thread's folder, standing in
+/// when the config holds none: T3 keeps skills in the folder's snapshot and sends it only to
+/// a client that asks.
+fn entries_with(
+    config: &Value,
+    thread: &Value,
+    roots: &HashMap<String, String>,
+    caps: &Value,
+    fetched: Option<&Value>,
+) -> Vec<Entry> {
+    let mut out = ours(caps);
+    let instance = instance(thread);
     let Some(provider) = models::providers(config)
         .iter()
         .find(|p| p["instanceId"].as_str() == Some(instance))
     else {
         return out;
     };
-    let snapshot = cwd(thread, roots).and_then(|cwd| {
-        provider["workspaceSnapshots"]
-            .as_array()?
-            .iter()
-            .find(|s| s["cwd"].as_str() == Some(cwd))
-    });
+    let snapshot = cwd(thread, roots)
+        .and_then(|cwd| {
+            provider["workspaceSnapshots"]
+                .as_array()?
+                .iter()
+                .find(|s| s["cwd"].as_str() == Some(cwd))
+        })
+        .or(fetched);
     let list = |field: &str| -> Vec<Value> {
         snapshot
             .and_then(|s| s[field].as_array())
@@ -702,6 +739,9 @@ pub struct Slash {
     at_cwd: Option<String>,
     /// Incremented when searches stop or the client changes so cancelled tasks don't write.
     search_seq: Arc<AtomicU64>,
+    snapshots: Arc<Mutex<Snapshots>>,
+    /// The `snapshots.count` the entries were built from.
+    loaded: u64,
 }
 
 impl Slash {
@@ -725,6 +765,63 @@ impl Slash {
             found.paths.clear();
             found.count += 1;
         }
+        self.snapshots = Arc::default();
+        self.loaded = 0;
+        self.open = None;
+    }
+
+    /// Asks T3 for the skills and commands of the thread's folder, as its own client does:
+    /// `server.getConfig` carries none of a folder's skills until a client has asked.
+    fn refresh(&mut self, thread: &Value) {
+        let Some((client, wake)) = self.searcher.clone() else {
+            return;
+        };
+        let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
+        let (instance, Some(cwd)) = (instance(thread), cwd(thread, &roots)) else {
+            return;
+        };
+        if instance.is_empty() {
+            return;
+        }
+        let key = (instance.to_string(), cwd.to_string());
+        let snapshots = self.snapshots.clone();
+        {
+            let Ok(mut held) = snapshots.lock() else {
+                return;
+            };
+            let wait = if held.held.get(&key).is_some_and(is_pending) {
+                SNAPSHOT_PENDING
+            } else {
+                SNAPSHOT_STALE
+            };
+            if held.asked.get(&key).is_some_and(|at| at.elapsed() < wait) {
+                return;
+            }
+            held.asked.insert(key.clone(), std::time::Instant::now());
+        }
+        tokio::spawn(async move {
+            let payload = json!({"instanceId": key.0, "cwd": key.1});
+            let Ok(answer) = client.call("server.refreshProviders", payload).await else {
+                return;
+            };
+            let snapshot = models::providers(&answer)
+                .iter()
+                .find(|p| p["instanceId"].as_str() == Some(key.0.as_str()))
+                .and_then(|p| p["workspaceSnapshots"].as_array())
+                .and_then(|all| {
+                    all.iter()
+                        .find(|s| s["cwd"].as_str() == Some(key.1.as_str()))
+                })
+                .cloned();
+            if let Some(snapshot) = snapshot
+                && let Ok(mut held) = snapshots.lock()
+            {
+                held.held.insert(key, snapshot);
+                held.count += 1;
+                drop(held);
+                wake();
+            }
+        });
     }
 
     fn stop_search(&mut self) {
@@ -889,18 +986,30 @@ impl Slash {
             (0..self.entries.len()).collect()
         } else {
             self.at_cwd = None;
-            if self.open.as_ref() == Some(&q) {
+            if let Some(thread) = thread {
+                self.refresh(thread);
+            }
+            let loaded = self.snapshots.lock().map_or(0, |s| s.count);
+            if self.open.as_ref() == Some(&q) && self.loaded == loaded {
                 return;
             }
             self.stop_search();
-            if self
-                .open
-                .as_ref()
-                .is_none_or(|(at, mark, _)| (*at, *mark) != (q.0, q.1))
+            if self.loaded != loaded
+                || self
+                    .open
+                    .as_ref()
+                    .is_none_or(|(at, mark, _)| (*at, *mark) != (q.0, q.1))
             {
+                self.loaded = loaded;
                 let roots = self.roots.lock().map(|r| r.clone()).unwrap_or_default();
                 self.entries = match (config, thread) {
-                    (Some(c), Some(t)) => entries(c, t, &roots, caps),
+                    (Some(c), Some(t)) => {
+                        let fetched = cwd(t, &roots).and_then(|cwd| {
+                            let key = (instance(t).to_string(), cwd.to_string());
+                            self.snapshots.lock().ok()?.held.get(&key).cloned()
+                        });
+                        entries_with(c, t, &roots, caps, fetched.as_ref())
+                    }
                     _ => entries(&Value::Null, &Value::Null, &roots, caps),
                 };
                 if self.no_rex {
@@ -1125,6 +1234,32 @@ mod tests {
 
     fn thread(worktree: Option<&str>) -> Value {
         json!({"projectId": "p", "worktreePath": worktree, "modelSelection": {"instanceId": "claude"}})
+    }
+
+    /// T3 0.1.15 sends a provider's skills only in a folder's snapshot, which a client asks for.
+    #[test]
+    fn skills_come_from_the_snapshot_asked_for_when_the_config_has_none() {
+        let mut config = config();
+        config["providers"][0]["workspaceSnapshots"] = json!([]);
+        config["providers"][0]["skills"] = json!([]);
+        let mut roots = HashMap::new();
+        roots.insert("p".to_string(), "/other".to_string());
+        let t = thread(None);
+        let skills = |e: &[Entry]| {
+            e.iter()
+                .filter(|e| e.kind == Kind::Skill)
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(skills(&entries(&config, &t, &roots, &Value::Null)).is_empty());
+
+        let fetched = json!({
+            "cwd": "/other",
+            "slashCommands": [],
+            "skills": [{"name": "pdf", "enabled": true}, {"name": "xlsx", "enabled": true}]
+        });
+        let e = entries_with(&config, &t, &roots, &Value::Null, Some(&fetched));
+        assert_eq!(skills(&e), ["pdf", "xlsx"]);
     }
 
     #[test]
