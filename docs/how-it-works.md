@@ -178,7 +178,16 @@ machine it's paired with, and draws what T3 says into one Rex session.
   picture on the clipboard as the key itself (`CSI 118 ; 9 u`), and Reply says to update Rex.
 - Markdown renders to ANSI with only the terminal's 16 colours, so it follows any light or dark
   theme. Code is syntax-highlighted; links are OSC 8.
-- Pictures draw with kitty graphics. HTML embeds (`html_render`) are snapshotted with a headless
+- Pictures draw with kitty graphics, by file path (`t=f`), so the terminal reads the file itself.
+  Under WSL, whose Rex is a Windows program that can't open a Linux path, they go as data
+  instead (`t=d`, base64 in 4096-byte chunks, always PNG); `TR3X_PICTURES=direct` or `file`
+  picks either.
+  Any image a line of an agent's message names by absolute or `~/` path draws: a line of only
+  pictures becomes them, and one with words keeps them and draws its pictures under it. Formats
+  other than PNG and JPEG draw from a PNG made of them. A thread on another machine names that
+  machine's files: each is fetched once per pane through its T3 (`assets.createUrl` with a
+  `media-file`, as T3's own chat shows them) into `fetched/` in tr3x's cache, then drawn from
+  there. HTML embeds (`html_render`) are snapshotted with a headless
   Chromium when one is installed (Playwright's, or Chrome), in the screen's light or dark.
 - Project icons follow T3: the icon chosen in project settings (emoji or monogram), else the
   favicon T3 serves through `assets.createUrl`, converted to PNG with `sips` and cached in
@@ -496,5 +505,6 @@ the workflow publishes the draft it staged, and `install.sh` downloads the lates
   thread's pane still shows them. The app has a global `Workspace.hiddenPaneButtons` preference,
   but `defaults write` with the button names didn't take effect in Rex 0.1.0 (1642) while it
   ran, and hiding them everywhere would also hide them in your other sessions.
-- Other machines' pictures and HTML snapshots: attachments are read from T3's folder on this
-  Mac. Over HTTP, `attachments` and `assets.createUrl` would serve them; not wired up yet.
+- Other machines' HTML snapshots and the pictures you sent: attachments are read from T3's
+  folder on this Mac. `assets.createUrl` would serve them, as it does an agent's pictures; not
+  wired up yet.

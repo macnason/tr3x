@@ -1,5 +1,7 @@
 //! Pictures in the conversation pane, drawn with the kitty graphics protocol, which Rex's
-//! terminal supports. Local image files show inline. An HTML embed from T3's `html_render`
+//! terminal supports. Image files a message names show inline: on this machine they're read
+//! where they are, and another machine's are fetched from its T3 (`assets.createUrl`), the way
+//! T3's own chat shows them. An HTML embed from T3's `html_render`
 //! shows as a snapshot taken with a headless Chromium when one is installed, under a titled
 //! link that opens the thread in T3 Code, where the page is interactive.
 
@@ -34,6 +36,11 @@ pub enum Ready {
     },
     Picture {
         path: PathBuf,
+    },
+    /// A picture fetched from the thread's machine, or None when it couldn't be.
+    Fetched {
+        source: String,
+        path: Option<PathBuf>,
     },
 }
 
@@ -118,6 +125,16 @@ pub struct Media {
     held: RefCell<Held>,
     /// The pictures that draw at full density, the newest; see `rank`.
     sharp: HashSet<PathBuf>,
+    /// The thread runs on another machine: its pictures are fetched from its T3.
+    pub remote: bool,
+    /// The terminal can't read this machine's files, so pictures go to it as data: under WSL,
+    /// where Rex runs on Windows, or with `TR3X_PICTURES=direct`.
+    pub direct: bool,
+    /// Pictures fetched from the thread's machine, by the path a message names; None while
+    /// asked or after it failed.
+    fetched: HashMap<String, Option<PathBuf>>,
+    /// Pictures a draw named that haven't been asked for yet.
+    wanted: RefCell<Vec<String>>,
 }
 
 /// A headless Chromium: Playwright's, or a Chrome or Chromium the machine has.
@@ -176,6 +193,10 @@ impl Media {
             chrome: find_chrome(),
             held: RefCell::default(),
             sharp: HashSet::new(),
+            remote: false,
+            direct: direct_pictures(),
+            fetched: HashMap::new(),
+            wanted: RefCell::default(),
         }
     }
 
@@ -246,7 +267,52 @@ impl Media {
                 self.pending_pictures.borrow_mut().insert(path, false);
                 true
             }
+            Ready::Fetched { source, path } => {
+                let changed = path.is_some();
+                self.fetched.insert(source, path);
+                changed
+            }
         }
+    }
+
+    /// The pictures a Markdown line names that can draw now, and whether the line is nothing
+    /// but them. Another machine's pictures not fetched yet are noted for `fetches`.
+    pub fn pictures_in(&self, line: &str) -> (Vec<PathBuf>, bool) {
+        let (sources, alone) = line_images(line);
+        let mut out = Vec::new();
+        for source in sources {
+            if !self.remote {
+                out.extend(local_file(&source));
+            } else if let Some(fetched) = self.fetched.get(&source) {
+                out.extend(fetched.clone());
+            } else {
+                let mut wanted = self.wanted.borrow_mut();
+                if !wanted.contains(&source) {
+                    wanted.push(source);
+                }
+            }
+        }
+        (out, alone)
+    }
+
+    /// How many pictures arrived after a draw: snapshots and fetched files. A change ranks
+    /// the pictures again.
+    pub fn arrived(&self) -> usize {
+        self.snapshots.len() + self.fetched.values().filter(|p| p.is_some()).count()
+    }
+
+    /// The pictures to fetch from the thread's machine, each asked for once.
+    pub fn fetches(&mut self) -> Vec<String> {
+        let wanted = std::mem::take(self.wanted.get_mut());
+        let mut out = Vec::new();
+        for source in wanted {
+            if self.fetched.contains_key(&source) {
+                continue;
+            }
+            self.fetched.insert(source.clone(), None);
+            out.push(source);
+        }
+        out
     }
 
     /// Starts a snapshot unless cached, queued, or tried twice in this scheme.
@@ -310,7 +376,7 @@ impl Media {
             if sharp.contains(&path) {
                 continue;
             }
-            let Some((w, h)) = png_size(&path).or_else(|| jpeg_size(&path)) else {
+            let Some((w, h, _)) = image_size(&path) else {
                 continue;
             };
             let scale = (1536.0 / w as f64).min(1920.0 / h as f64).min(1.0);
@@ -327,7 +393,9 @@ impl Media {
     /// The terminal reads the file itself, so nothing large goes through the pty. None for a
     /// picture bigger than a pane holds.
     pub fn picture(&self, path: &Path, cols: usize) -> Option<(String, usize)> {
-        let (w, h) = png_size(path).or_else(|| jpeg_size(path))?;
+        let (w, h, drawable) = image_size(path)?;
+        // Sent as data, only PNG is sure to be read: JPEG goes through a PNG too.
+        let drawable = drawable && !(self.direct && png_size(path).is_none());
         if w == 0 || h == 0 {
             return None;
         }
@@ -338,11 +406,18 @@ impl Media {
         let rows = (cols as f64 * ratio * h as f64 / w as f64)
             .round()
             .clamp(1.0, 60.0) as usize;
-        let (path, pixels) = self.display_picture(path, w, h, cols)?;
+        let (path, pixels) = self.display_picture(path, w, h, cols, drawable)?;
         let bytes = pixels.0 as u64 * pixels.1 as u64 * 4;
         if bytes > PICTURE_BUDGET {
             return None;
         }
+        // A terminal that can't read this machine's files gets the picture itself.
+        let data = match self.direct {
+            true => {
+                Some(base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).ok()?))
+            }
+            false => None,
+        };
         // Room for it, freeing the oldest pictures. Their rows stay, blank.
         let mut seq = String::new();
         let mut held = self.held.borrow_mut();
@@ -356,13 +431,29 @@ impl Media {
         let id = held.next_id;
         held.pictures.push_back((id, bytes));
         held.bytes += bytes;
-        let name =
-            base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes());
-        // i= its own id, so it can be freed. f=100 PNG (the terminal sniffs JPEG too), t=f a
-        // file, C=1 leave the cursor alone, q=2 quiet.
-        seq.push_str(&format!(
-            "\x1b_Ga=T,i={id},f=100,t=f,c={cols},r={rows},C=1,q=2;{name}\x1b\\"
-        ));
+        // i= its own id, so it can be freed. f=100 PNG (the terminal sniffs JPEG too), C=1
+        // leave the cursor alone, q=2 quiet.
+        let keys = format!("a=T,i={id},f=100,c={cols},r={rows},C=1,q=2");
+        match data {
+            // t=d the picture itself, in chunks of 4096, m=1 while more follow.
+            Some(data) => {
+                let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
+                for (n, chunk) in chunks.iter().enumerate() {
+                    let more = u8::from(n + 1 < chunks.len());
+                    let chunk = std::str::from_utf8(chunk).unwrap_or_default();
+                    match n {
+                        0 => seq.push_str(&format!("\x1b_G{keys},t=d,m={more};{chunk}\x1b\\")),
+                        _ => seq.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\")),
+                    }
+                }
+            }
+            // t=f a file the terminal reads.
+            None => {
+                let name = base64::engine::general_purpose::STANDARD
+                    .encode(path.to_string_lossy().as_bytes());
+                seq.push_str(&format!("\x1b_G{keys},t=f;{name}\x1b\\"));
+            }
+        }
         Some((seq, rows))
     }
 
@@ -372,6 +463,7 @@ impl Media {
         w: u32,
         h: u32,
         cols: usize,
+        drawable: bool,
     ) -> Option<(PathBuf, (u32, u32))> {
         // 2x for the newest pictures, 1x for the rest.
         let density = if self.sharp.contains(path) { 16 } else { 8 };
@@ -379,7 +471,7 @@ impl Media {
             (cols.saturating_mul(density) as u32).clamp(16, density as u32 * 96),
             density as u32 * 120,
         );
-        if w <= bounds.0 && h <= bounds.1 {
+        if drawable && w <= bounds.0 && h <= bounds.1 {
             return Some((path.to_path_buf(), (w, h)));
         }
         let meta = std::fs::metadata(path).ok()?;
@@ -422,10 +514,18 @@ impl Drop for Media {
 }
 
 fn display_derivative(source: &Path, destination: &Path, bounds: (u32, u32)) -> Option<()> {
-    let image =
-        image::open(source)
-            .ok()?
-            .resize(bounds.0, bounds.1, image::imageops::FilterType::Triangle);
+    let image = image::ImageReader::open(source)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    // Never larger than the original: a small GIF converts at its own size.
+    let image = if image.width() > bounds.0 || image.height() > bounds.1 {
+        image.resize(bounds.0, bounds.1, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
     std::fs::create_dir_all(destination.parent()?).ok()?;
     let temporary = destination.with_extension(format!("{}.png", uuid::Uuid::new_v4()));
     let result = image
@@ -593,15 +693,169 @@ fn jpeg_size(path: &Path) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
-/// A Markdown image line, `![alt](/path)`, that names a file on this Mac.
-pub fn local_image(line: &str) -> Option<(String, PathBuf)> {
-    let line = line.trim();
-    let rest = line.strip_prefix("![")?;
-    let (alt, rest) = rest.split_once("](")?;
-    let path = rest.strip_suffix(')')?;
-    let path = path.strip_prefix("file://").unwrap_or(path);
-    let path = PathBuf::from(path);
-    (path.is_absolute() && path.is_file()).then(|| (alt.to_string(), path))
+/// Whether pictures go to the terminal as data instead of a path: `TR3X_PICTURES=direct` or
+/// `file` says, else WSL, whose Rex is a Windows program that can't open a Linux path.
+fn direct_pictures() -> bool {
+    match std::env::var("TR3X_PICTURES").as_deref() {
+        Ok("direct") => true,
+        Ok("file") => false,
+        _ => {
+            std::env::var_os("WSL_DISTRO_NAME").is_some()
+                || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .is_ok_and(|r| r.to_ascii_lowercase().contains("microsoft"))
+        }
+    }
+}
+
+/// A picture's size, and whether the terminal reads it as it is (PNG or JPEG). GIF, WebP and
+/// the rest draw from a PNG made of them.
+fn image_size(path: &Path) -> Option<(u32, u32, bool)> {
+    if let Some((w, h)) = png_size(path).or_else(|| jpeg_size(path)) {
+        return Some((w, h, true));
+    }
+    let (w, h) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some((w, h, false))
+}
+
+/// The images a Markdown line names, as paths (`/abs`, or `~/` for the home folder), and
+/// whether the line is nothing but them. URLs and relative paths are left out.
+pub fn line_images(line: &str) -> (Vec<String>, bool) {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    // A table row's picture can't sit under the row without breaking the table.
+    if !line.contains("](") || line.trim_start().starts_with('|') {
+        return (Vec::new(), false);
+    }
+    let mut sources = Vec::new();
+    let mut alone = true;
+    let mut depth = 0usize;
+    for event in Parser::new(line) {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                depth += 1;
+                match image_path(&dest_url) {
+                    Some(path) => sources.push(path),
+                    None => alone = false,
+                }
+            }
+            Event::End(TagEnd::Image) => depth = depth.saturating_sub(1),
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) => {}
+            Event::SoftBreak | Event::HardBreak => {}
+            Event::Text(text) if depth == 0 && text.trim().is_empty() => {}
+            _ if depth > 0 => {}
+            _ => alone = false,
+        }
+    }
+    let alone = alone && !sources.is_empty();
+    (sources, alone)
+}
+
+/// An image destination as a path: `file://` dropped, `%20` and the like decoded. None for a
+/// URL or a relative path.
+fn image_path(destination: &str) -> Option<String> {
+    let raw = match destination.strip_prefix("file://") {
+        Some(rest) => rest.strip_prefix("localhost").unwrap_or(rest),
+        None => destination,
+    };
+    if !(raw.starts_with('/') || raw.starts_with("~/")) || raw.starts_with("//") {
+        return None;
+    }
+    // A file URL's query or fragment isn't the file's; a bare path keeps a `#` in its name.
+    let raw = if destination.starts_with("file://") {
+        raw.split(['?', '#']).next()?
+    } else {
+        raw
+    };
+    let mut decoded = Vec::new();
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let hex: Vec<u8> = bytes.by_ref().take(2).collect();
+        match std::str::from_utf8(&hex)
+            .ok()
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            Some(value) if hex.len() == 2 => decoded.push(value),
+            _ => {
+                decoded.push(b'%');
+                decoded.extend(hex);
+            }
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    (!path.chars().any(char::is_control)).then_some(path)
+}
+
+/// A path `image_path` gave, as a file on this machine.
+fn local_file(path: &str) -> Option<PathBuf> {
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => crate::install::home().join(rest),
+        None => PathBuf::from(path),
+    };
+    path.is_file().then_some(path)
+}
+
+/// Fetches a picture from the thread's machine through T3, as T3's own chat shows it, into
+/// tr3x's cache here: one file per machine and path, replaced by the next fetch of it.
+pub async fn fetch(
+    client: std::sync::Arc<t3client::env::Env>,
+    thread_id: String,
+    source: String,
+) -> Ready {
+    let path = fetch_to(&client, &thread_id, &source).await;
+    Ready::Fetched { source, path }
+}
+
+async fn fetch_to(client: &t3client::env::Env, thread_id: &str, source: &str) -> Option<PathBuf> {
+    let asset = client
+        .call(
+            "assets.createUrl",
+            serde_json::json!({"resource": {
+                "_tag": "media-file", "threadId": thread_id, "path": source,
+            }}),
+        )
+        .await
+        .ok()?;
+    let relative = asset["relativeUrl"].as_str()?;
+    // The owning server supplies a path, never a new authority or protocol.
+    if !relative.starts_with('/')
+        || relative.starts_with("//")
+        || relative.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let origin = client.api().await.ok()?.origin;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    origin.hash(&mut hash);
+    source.hash(&mut hash);
+    let dir = crate::platform::cache().join("fetched");
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    let file = dir.join(format!("{:x}", hash.finish()));
+    let partial = dir.join(format!("{:x}.{}.part", hash.finish(), uuid::Uuid::new_v4()));
+    let fetched = tokio::process::Command::new("curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            "33554432",
+            "-o",
+        ])
+        .arg(&partial)
+        .arg(format!("{}{relative}", origin.trim_end_matches('/')))
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    let moved = fetched && tokio::fs::rename(&partial, &file).await.is_ok();
+    let _ = tokio::fs::remove_file(&partial).await;
+    moved.then_some(file)
 }
 
 #[cfg(test)]
@@ -632,6 +886,153 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn a_line_names_its_pictures_by_path() {
+        assert_eq!(
+            line_images("![a](/tmp/x.png)"),
+            (vec!["/tmp/x.png".to_string()], true)
+        );
+        assert_eq!(
+            line_images("  ![a](</tmp/a b.png> \"t\") ![b](~/y%20z.gif)"),
+            (
+                vec!["/tmp/a b.png".to_string(), "~/y z.gif".to_string()],
+                true
+            )
+        );
+        assert_eq!(
+            line_images("1. Here ![a](file:///tmp/x.png) it is"),
+            (vec!["/tmp/x.png".to_string()], false)
+        );
+        assert_eq!(
+            line_images("![a](</tmp/shot #2.png>)"),
+            (vec!["/tmp/shot #2.png".to_string()], true)
+        );
+        assert_eq!(line_images("![a](https://x.dev/a.png)"), (vec![], false));
+        assert_eq!(line_images("![a](shots/a.png)"), (vec![], false));
+        assert_eq!(line_images("| ![a](/tmp/x.png) |"), (vec![], false));
+        assert_eq!(line_images("`![a](/tmp/x.png)`"), (vec![], false));
+    }
+
+    #[tokio::test]
+    async fn gif_and_webp_draw_from_a_png_made_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = Media::new(None);
+        media.cache = dir.path().join("cache");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        media.listen(tx);
+        for name in ["a.gif", "a.webp"] {
+            let source = dir.path().join(name);
+            image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 10, 10, 255]))
+                .save(&source)
+                .unwrap();
+            assert!(
+                media.picture(&source, 40).is_none(),
+                "{name} converts first"
+            );
+            let ready = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(media.ready(ready));
+            let drawn = submitted_path(&media.picture(&source, 40).unwrap().0);
+            assert_ne!(drawn, source);
+            assert_eq!(png_size(&drawn), Some((40, 30)), "{name} at its own size");
+        }
+    }
+
+    /// TR3X_FETCH_ENV=omarchy TR3X_FETCH_PATH='~/pic.png' cargo test -p tr3x -- --ignored fetches_a
+    #[tokio::test]
+    #[ignore]
+    async fn fetches_a_picture_from_another_machine() {
+        let env = std::env::var("TR3X_FETCH_ENV").unwrap();
+        let source = std::env::var("TR3X_FETCH_PATH").unwrap();
+        let client = crate::t3::machine(&env).unwrap();
+        assert!(!client.is_local());
+        let shell = client.shell().await.unwrap();
+        let thread = shell.threads[0]["id"].as_str().unwrap().to_string();
+        let Ready::Fetched { path, .. } = fetch(client, thread, source).await else {
+            panic!("not a fetch");
+        };
+        let path = path.expect("fetched");
+        let size = png_size(&path).or_else(|| jpeg_size(&path));
+        println!("{} {size:?}", path.display());
+        assert!(size.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_cant_read_files_gets_the_picture_as_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = Media::new(None);
+        media.cache = dir.path().join("cache");
+        media.direct = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        media.listen(tx);
+        let source = dir.path().join("big.png");
+        image::RgbaImage::from_fn(300, 200, |x, y| {
+            let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+            image::Rgba([n as u8, (n >> 8) as u8, (n >> 16) as u8, 255])
+        })
+        .save(&source)
+        .unwrap();
+        // The newest, sharp picture draws from the file itself.
+        media.rank([source.clone()].into_iter());
+        let (seq, _) = media.picture(&source, 40).unwrap();
+        assert!(!seq.contains("t=f"));
+        let chunks: Vec<&str> = seq.split("\x1b_G").filter(|c| !c.is_empty()).collect();
+        assert!(chunks.len() > 1, "split into chunks");
+        assert!(chunks[0].contains("t=d,m=1;"));
+        assert!(chunks.last().unwrap().starts_with("m=0;"));
+        let data: String = chunks
+            .iter()
+            .map(|c| c.split_once(';').unwrap().1.trim_end_matches("\x1b\\"))
+            .collect();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert_eq!(png, std::fs::read(&source).unwrap());
+        // JPEG goes as a PNG made of it.
+        let jpeg = dir.path().join("a.jpg");
+        image::RgbImage::new(40, 30).save(&jpeg).unwrap();
+        media.rank([jpeg.clone()].into_iter());
+        assert!(media.picture(&jpeg, 40).is_none());
+        let ready = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(media.ready(ready));
+        let (seq, _) = media.picture(&jpeg, 40).unwrap();
+        let data = seq.split_once(';').unwrap().1.trim_end_matches("\x1b\\");
+        let sent = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert!(sent.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn another_machines_pictures_are_asked_for_once_then_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here.png");
+        image::RgbaImage::new(8, 8).save(&here).unwrap();
+        let line = format!("![a]({})", here.display());
+        let mut media = Media::new(None);
+        media.remote = true;
+        // A path that exists here too is still the other machine's file.
+        assert!(media.pictures_in(&line).0.is_empty());
+        assert!(media.pictures_in(&line).0.is_empty());
+        let source = here.display().to_string();
+        assert_eq!(media.fetches(), vec![source.clone()]);
+        assert!(media.fetches().is_empty());
+        assert!(media.pictures_in(&line).0.is_empty());
+        assert!(media.fetches().is_empty(), "asked once");
+        let fetched = dir.path().join("fetched");
+        std::fs::copy(&here, &fetched).unwrap();
+        assert!(media.ready(Ready::Fetched {
+            source: source.clone(),
+            path: Some(fetched.clone()),
+        }));
+        assert_eq!(media.pictures_in(&line).0, vec![fetched]);
     }
 
     #[tokio::test]

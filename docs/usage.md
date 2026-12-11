@@ -92,7 +92,8 @@ a column count). `/width t3` goes back to following T3.
   position resets on resize, including when Reply grows for a longer message.
 - **Rex keeps some keys.** ⌘Enter never reaches a pane (Find Thread uses ⌥Enter). Rex turns
   ⌘← ⌘→ and ⌘⌫ into Ctrl+A, Ctrl+E and Ctrl+U on the way, which do the same.
-- **Pictures** need kitty graphics (Rex has it). HTML snapshots need a headless Chromium;
+- **Pictures** need kitty graphics (Rex has it). An agent's picture draws when its Markdown
+  names a file by absolute or `~/` path; URLs, relative paths and pictures in tables don't. HTML snapshots need a headless Chromium;
   without one an embed is a titled link.
 - **One size at a time.** Rex sizes a pane to one device. The others show that size, cut off
   if theirs is smaller, until one of them presses ⌃⌘T (Fit to This Device) or switches to the
@@ -100,8 +101,8 @@ a column count). `/width t3` goes back to following T3.
 - **Offline machines.** A machine out of reach keeps its tabs where they are, marked
   `(offline)` after 30 seconds. Its conversation says so and Reply keeps what you type until it
   answers again. Nothing is settled or closed for a machine sync can't see.
-- **Other machines' files.** HTML snapshots need the attachment on this Mac, so on another
-  machine an embed is a titled link. Add folder adds folders on this Mac only.
+- **Other machines' files.** Pictures an agent names come from that machine's T3, but HTML
+  snapshots need the attachment on this Mac, so on another machine an embed is a titled link. Add folder adds folders on this Mac only.
 - **Pull requests on GitHub.** sup reads GitHub with the host's `gh` login, whichever machine
   the thread runs on. T3 makes the pull request with its own login there.
 - **Tailscale for other machines.** Finding and pairing machines goes over your tailnet. Without
