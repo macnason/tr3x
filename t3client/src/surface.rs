@@ -102,13 +102,33 @@ const KEYBINDINGS: &[Section] = &[
     },
 ];
 
+/// A minified build keeps neither the names above nor the line breaks, so there each list is
+/// the one that holds an entry it can't do without.
+const CAPABILITY_ANCHORS: &[(&str, Take)] = &[("connectionProbe", Take::Key)];
+const COMMAND_ANCHORS: &[(&str, Take)] = &[
+    ("thread.settle", Take::Literal),
+    ("project.create", Take::Literal),
+];
+const METHOD_ANCHORS: &[(&str, Take)] = &[
+    ("orchestration.subscribeShell", Take::Value),
+    ("assets.createUrl", Take::Value),
+];
+const KEYBINDING_ANCHORS: &[(&str, Take)] = &[
+    ("sidebar.toggle", Take::Item),
+    ("modelPicker.toggle", Take::Item),
+    ("thread.settle", Take::Item),
+];
+
 impl Surface {
     /// Reads the surface from a T3 build's bytes. A list that isn't there is an error: T3 moved
     /// it, and this needs to learn where.
     pub fn read(bytes: &[u8]) -> Result<Surface> {
         let mut missing = Vec::new();
-        let mut take = |sections: &[Section], name: &str| {
-            let found = collect(bytes, sections);
+        let mut take = |sections: &[Section], anchors: &[(&str, Take)], name: &str| {
+            let mut found = collect(bytes, sections);
+            if found.is_empty() {
+                found = collect_minified(bytes, anchors);
+            }
             if found.is_empty() {
                 missing.push(name.to_string());
             }
@@ -116,10 +136,10 @@ impl Surface {
         };
         let surface = Surface {
             t3: None,
-            capabilities: take(CAPABILITIES, "capabilities"),
-            commands: take(COMMANDS, "commands"),
-            methods: take(METHODS, "methods"),
-            keybindings: take(KEYBINDINGS, "keybindings"),
+            capabilities: take(CAPABILITIES, CAPABILITY_ANCHORS, "capabilities"),
+            commands: take(COMMANDS, COMMAND_ANCHORS, "commands"),
+            methods: take(METHODS, METHOD_ANCHORS, "methods"),
+            keybindings: take(KEYBINDINGS, KEYBINDING_ANCHORS, "keybindings"),
         };
         if !missing.is_empty() {
             bail!(
@@ -210,6 +230,129 @@ fn collect(bytes: &[u8], sections: &[Section]) -> BTreeSet<String> {
     out
 }
 
+/// Every name in the lists that hold `anchors`, in a minified build. Empty unless each anchor
+/// has its list, so that one T3 moved isn't passed off as names it removed.
+fn collect_minified(bytes: &[u8], anchors: &[(&str, Take)]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for &(anchor, take) in anchors {
+        let mut found = BTreeSet::new();
+        let mut from = 0;
+        while let Some(at) = find(&bytes[from..], anchor.as_bytes()) {
+            let at = from + at;
+            from = at + anchor.len();
+            if let Some(open) = list_around(bytes, at, take) {
+                let names: BTreeSet<String> = entries(&bytes[open + 1..])
+                    .into_iter()
+                    .filter_map(|e| minified_entry(e, take))
+                    .collect();
+                if names.contains(anchor) {
+                    found.extend(names);
+                }
+            }
+        }
+        if found.is_empty() {
+            return found;
+        }
+        out.extend(found);
+    }
+    out
+}
+
+/// Where the list that has an entry's name at `at` opens, if the brackets around the name are
+/// the ones such an entry sits in.
+fn list_around(bytes: &[u8], at: usize, take: Take) -> Option<usize> {
+    // Innermost first. The capabilities are a schema, `Struct({…})`, unlike a server's own.
+    let (around, list): (&[u8], usize) = match take {
+        Take::Literal => (b"({([", 3),
+        Take::Key => (b"{(", 0),
+        Take::Value => (b"{", 0),
+        Take::Item => (b"[", 0),
+    };
+    let (mut end, mut open) = (at, 0);
+    for (n, &bracket) in around.iter().enumerate() {
+        end = opener(&bytes[..end])?;
+        if bytes[end] != bracket {
+            return None;
+        }
+        if n == list {
+            open = end;
+        }
+    }
+    Some(open)
+}
+
+/// The last bracket in `bytes` that isn't closed again. Text can't be told apart backwards, so a
+/// lone bracket in it hides the list, which `Surface::read` then reports as missing.
+fn opener(bytes: &[u8]) -> Option<usize> {
+    let mut depth = 0;
+    bytes.iter().rposition(|b| match b {
+        b')' | b']' | b'}' => {
+            depth += 1;
+            false
+        }
+        b'(' | b'[' | b'{' if depth == 0 => true,
+        b'(' | b'[' | b'{' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// The entries of the list whose inside `rest` starts with, up to the bracket that closes it.
+fn entries(rest: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut i) = (0, 0, 0);
+    while i < rest.len() {
+        match rest[i] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < rest.len() && rest[i] != quote {
+                    i += if rest[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => {
+                out.push(&rest[start..i]);
+                return out;
+            }
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(&rest[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Never closed: not a list.
+    Vec::new()
+}
+
+/// The name a minified entry holds.
+fn minified_entry(entry: &[u8], take: Take) -> Option<String> {
+    let string = |s: &[u8]| {
+        let (&quote, rest) = s.split_first()?;
+        if !b"\"'`".contains(&quote) {
+            return None;
+        }
+        let len = rest.iter().position(|&b| b == quote)?;
+        name(&rest[..len])
+    };
+    let after_colon = || Some(entry.iter().position(|&b| b == b':')? + 1);
+    match take {
+        // `O({type:y(`name`),…})`
+        Take::Literal => {
+            const TYPE: &[u8] = b"({type:";
+            let value = &entry[find(entry, TYPE)? + TYPE.len()..];
+            string(&value[value.iter().position(|&b| b == b'(')? + 1..])
+        }
+        Take::Key => name(&entry[..after_colon()? - 1]),
+        Take::Value => string(&entry[after_colon()?..]),
+        Take::Item => string(entry),
+    }
+}
+
 fn quoted(rest: &[u8]) -> Option<&[u8]> {
     let len = rest.iter().position(|&b| b == b'"')?;
     Some(&rest[..len])
@@ -217,7 +360,7 @@ fn quoted(rest: &[u8]) -> Option<&[u8]> {
 
 /// The name on an entry's line, past its indentation.
 fn entry(line: &[u8], take: Take) -> Option<String> {
-    let name = match take {
+    name(match take {
         Take::Literal => quoted(line.strip_prefix(b"type: Literal(\"")?)?,
         Take::Key => {
             let len = line.iter().position(|&b| b == b':')?;
@@ -228,7 +371,11 @@ fn entry(line: &[u8], take: Take) -> Option<String> {
             quoted(&line[at + 3..])?
         }
         Take::Item => quoted(line.strip_prefix(b"\"")?)?,
-    };
+    })
+}
+
+/// `name` as text, if it looks like one.
+fn name(name: &[u8]) -> Option<String> {
     let fine = |b: &u8| b.is_ascii_alphanumeric() || b"._-/$".contains(b);
     (!name.is_empty() && name.iter().all(fine)).then(|| String::from_utf8_lossy(name).into_owned())
 }
@@ -343,6 +490,67 @@ mod tests {
         // A mention isn't a declaration.
         let mention = "export { OrchestrationV2Command = Union([\n\t\ttype: Literal(\"x.y\")\n]);";
         assert!(collect(mention.as_bytes(), COMMANDS).is_empty());
+    }
+
+    const MINIFIED: &str = concat!(
+        "y={capabilities:{connectionProbe:!0,notInTheSchema:!0}};P=O({title:F,repositoryIdentity:N(g(R))});",
+        "const Ap=O({repositoryIdentity:w.pipe(E(i(!1))),connectionProbe:f(w),fileAttachments:f(O({maxUploadBytes:v})),threadSnooze:f(w)}),",
+        "wg=[`thread.settle`,`thread.pin`,...Sg],Mp=[`modelPicker.toggle`],Tg=[`sidebar.toggle`,...Mp,...wg],",
+        "o_=A([O({type:y(`project.create`),commandId:W}),O({type:y(`project.delete`),force:N(w)})]),",
+        "cm=A([O({type:y(`thread.fork`),sourcePoint:A([O({type:y(`run`)})])}),",
+        "O({type:y(`thread.settle`),note:h.annotate({description:`one, (two`})}),O({type:y(`thread.stop`)})]),",
+        "om={subscribeShell:`orchestration.subscribeShell`,forceStopThread:`orchestration.forceStopThread`},",
+        "wm={assetsCreateUrl:`assets.createUrl`};",
+        "switch(t.type){case`thread.settle`:return{type:`thread.settled`}}",
+    );
+
+    #[test]
+    fn reads_a_minified_build() {
+        let s = Surface::read(MINIFIED.as_bytes()).unwrap();
+        assert_eq!(
+            s.capabilities,
+            set(&[
+                "connectionProbe",
+                "fileAttachments",
+                "repositoryIdentity",
+                "threadSnooze"
+            ])
+        );
+        assert_eq!(
+            s.commands,
+            set(&[
+                "project.create",
+                "project.delete",
+                "thread.fork",
+                "thread.settle",
+                "thread.stop"
+            ])
+        );
+        assert_eq!(
+            s.methods,
+            set(&[
+                "assets.createUrl",
+                "orchestration.forceStopThread",
+                "orchestration.subscribeShell"
+            ])
+        );
+        assert_eq!(
+            s.keybindings,
+            set(&[
+                "modelPicker.toggle",
+                "sidebar.toggle",
+                "thread.pin",
+                "thread.settle"
+            ])
+        );
+    }
+
+    /// Half of the methods would read as the other half having been removed.
+    #[test]
+    fn a_minified_build_needs_every_list() {
+        let moved = MINIFIED.replace("assets.createUrl", "assets.makeUrl");
+        let e = Surface::read(moved.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("methods") && !e.contains("commands"), "{e}");
     }
 
     #[test]
