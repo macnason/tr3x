@@ -104,6 +104,10 @@ fn t3s() -> PathBuf {
     t3client::descriptor::t3_home().join("userdata/client-settings.json")
 }
 
+pub fn client_settings() -> Value {
+    read(&t3s()).map(Value::Object).unwrap_or_default()
+}
+
 /// Whether a message to a running thread steers it, as T3 Code's Follow-up behavior says.
 /// T3's default is to steer.
 pub fn follow_up_steers() -> bool {

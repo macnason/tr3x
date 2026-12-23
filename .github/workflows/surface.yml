@@ -91,3 +91,6 @@ jobs:
           else
             gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
           fi
+
+      - name: Check T3 load balancing for drift
+        run: python3 scripts/check-t3-balance "$RUNNER_TEMP/t3/client"

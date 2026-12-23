@@ -1,0 +1,43 @@
+"""Flag changes to Nightly's private client-side picker without executing its JS."""
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+# 0.1.18-nightly.20261223.6670. Ignore minifier renames, keep field names,
+# thresholds, operators and the order in which candidates are compared.
+expected = "417088235a7c6dadeebd4a0fd48d24d8ff592c8e7652ee10633355766d13c3de"
+for path in Path(sys.argv[1]).rglob("*.js"):
+    source = path.read_text()
+    at = source.find(".availableMemoryBytes/")
+    if at < 0:
+        continue
+    start = source.rfind("function ", 0, at)
+    end = source.find("}var ", at)
+    body = source[start:end + 1]
+    if "cpuUtilization" not in body or "alwaysOn" not in body:
+        continue
+    # The fresh send-time probe supplies the receipt timestamp and weight.
+    probe = re.search(
+        r"Promise\.all\(.{0,100}?\.hostResources\(.{0,100}?refresh:!0.{0,450}?\}\)\),Date\.now\(\)",
+        source[end:end + 4000],
+    )
+    if not probe:
+        sys.exit("T3 fresh host resource probe changed. Review tr3x/src/new/balance.rs.")
+    body += probe.group()
+    names = {}
+
+    def rename(match):
+        word = match.group()
+        if len(word) > 2 or word in ("if", "of"):
+            return word
+        return names.setdefault(word, f"_{len(names)}")
+
+    normalized = re.sub(r"\b[A-Za-z_$][\w$]*\b", rename, body)
+    digest = hashlib.sha256(normalized.encode()).hexdigest()
+    if digest != expected:
+        sys.exit(f"T3 ranking changed ({digest}). Review tr3x/src/new/balance.rs before updating the fingerprint.")
+    print("T3 ranking unchanged")
+    break
+else:
+    sys.exit("Could not locate T3's load balancer. Check the client bundle and tr3x/src/new/balance.rs.")
