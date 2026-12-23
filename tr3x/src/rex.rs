@@ -283,6 +283,29 @@ impl Rex {
         Ok(owner_in(&clients, owner).map(|here| (owner.to_string(), here)))
     }
 
+    /// Whether `client` is connected over the local Unix socket (this machine).
+    pub async fn client_is_local(&self, client: &str) -> Result<bool> {
+        let clients = self.json(&["client", "ls", "--json"], None).await?;
+        owner_in(&clients, client).context("Rex doesn't list that client")
+    }
+
+    /// Opens a web or `t3code://` URL on `client` (or the app owning this pane when `None`)
+    /// through `rex open`.
+    pub async fn open_url(&self, client: Option<&str>, url: &str) -> Result<()> {
+        if !valid_open_url(url) {
+            bail!("Refusing to open unsupported URL {url:?}");
+        }
+        let mut args = Vec::new();
+        if let Some(id) = client.filter(|c| !c.is_empty()) {
+            args.push("-C");
+            args.push(id);
+        }
+        args.push("open");
+        args.push("--");
+        args.push(url);
+        self.run(&args, None).await.map(drop)
+    }
+
     /// One of a client's own actions, such as `client.update.status`, and what it returns.
     pub async fn app_action(&self, client: &str, action: &str) -> Result<Value> {
         self.json(&["-C", client, "do", action, "--json"], None)
@@ -296,6 +319,14 @@ impl Rex {
                 }
             })
     }
+}
+
+/// Whether `url` is safe to hand to `rex open`: an http(s) or `t3code://` URL without control
+/// characters or whitespace.
+fn valid_open_url(url: &str) -> bool {
+    let ok_scheme =
+        url.starts_with("https://") || url.starts_with("http://") || url.starts_with("t3code://");
+    ok_scheme && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Whether `owner`, among `clients`, is connected from this machine.
@@ -488,5 +519,17 @@ mod tests {
         assert_eq!(lua_str("a"), "[[\na]]");
         assert_eq!(lua_str("x]]y"), "[=[\nx]]y]=]");
         assert_eq!(lua_str("[1]"), "[=[\n[1]]=]");
+    }
+
+    #[test]
+    fn open_url_allows_only_web_and_t3code_urls() {
+        use super::valid_open_url;
+        assert!(valid_open_url("https://mini.ts.net/e1/t1"));
+        assert!(valid_open_url("http://100.64.0.1:3773/e1/t1"));
+        assert!(valid_open_url("t3code://threads/e1/t1"));
+        assert!(!valid_open_url("file:///etc/passwd"));
+        assert!(!valid_open_url("--flag"));
+        assert!(!valid_open_url("https://example.com/a b"));
+        assert!(!valid_open_url("https://example.com/\n"));
     }
 }

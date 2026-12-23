@@ -261,9 +261,10 @@ over the tailnet only draws.
 - **Opening a thread.** A link is opened by the device it's clicked on, so the conversation's
   title links to `<origin>/<environment>/<thread>`, T3's web route for a thread, at the tailnet
   address T3 lists in `server.getConfig` (`directEndpoints`, HTTPS first). `TR3X_WEB_URL` sets
-  another, and `none` keeps T3 Code's `t3code://threads/…` link. `t3_open` runs `open` only when
-  the client that ran it connects over the local socket. `/open` in Reply opens T3 Code when no
-  app is attached from elsewhere, and otherwise shows the link to click.
+  another, and `none` keeps T3 Code's `t3code://threads/…` link. `t3_open` opens T3 Code on
+  this Mac when run locally, and opens the thread's web URL on the calling laptop or phone
+  through `rex open -C <client_id>` when run over the network. `/open` in Reply does the same
+  for the device owning the pane, falling back to printing the link on older Rex versions.
 
 ## Actions
 
@@ -480,17 +481,18 @@ any ✗ exits non-zero. A missing headless Chromium is only a warning.
 ## Localhost forwarding
 
 An agent on another machine that starts a dev server links to `http://localhost:5173`, which on
-this Mac is nothing. While a thread from a machine paired over SSH has its tab open, its
-conversation pane forwards each `localhost`, `127.0.0.1`, `0.0.0.0` or `[::1]` port (1024 and
-up) that a reply in the latest run links to: `ssh -N -L 127.0.0.1:PORT:<there>:PORT`, where
-`<there>` is whichever of `127.0.0.1` and `::1` answers an HTTP request with HTTP or TLS. A
-server that isn't up yet gets two minutes of tries, then none. A port in use on this Mac is
-left alone, and so are the ports databases, Docker and the kubelet listen on, since a page in a
-browser here could reach them. `ssh` runs under a shell that holds a pipe from the pane and
-stops it when the pipe closes, so a pane that's killed leaves no forward behind. A laptop or
-phone ⌘-clicking the link gets Rex's own forward to this Mac, which runs on through this one.
-Machines paired through a Rex host or a link have no SSH host, so they get none; Rex's own `rex
-forward` would need a session and a Rex server of 0.1.0-preview.19 or later on that machine.
+this Mac is nothing. While a thread from a machine paired over SSH or through a Rex host has
+its tab open, its conversation pane forwards each `localhost`, `127.0.0.1`, `0.0.0.0` or
+`[::1]` port (1024 and up) that a reply in the latest run links to: `ssh -N -L
+127.0.0.1:PORT:<there>:PORT` for SSH hosts, or `rex --server=<host> forward new -L
+127.0.0.1:PORT:<there>:PORT` for Rex hosts, where `<there>` is whichever of `127.0.0.1` and
+`::1` answers an HTTP request with HTTP or TLS. A server that isn't up yet gets two minutes of
+tries, then none. A port in use on this Mac is left alone, and so are the ports databases,
+Docker and the kubelet listen on, since a page in a browser here could reach them. The forward
+runs under a shell that holds a pipe from the pane and stops it cleanly with `SIGTERM` when the
+pipe closes, so a pane that's killed leaves no forward or tunnel block behind. A laptop or phone
+⌘-clicking the link gets Rex's own forward to this Mac, which runs on through this one.
+Machines paired only by a link have neither an SSH host nor a Rex host, so they get none.
 
 ## Repo layout
 

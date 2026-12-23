@@ -237,9 +237,14 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// Open the thread in T3 Code.
+    /// Open the thread in T3 Code (or on the calling remote Rex device through `rex open`).
     #[command(hide = true)]
-    Open(Target),
+    Open {
+        #[arg(long)]
+        client: Option<String>,
+        #[command(flatten)]
+        target: Target,
+    },
     /// Show the thread's pull request in a drawer beside it; --create makes it first.
     #[command(hide = true)]
     Pr {
@@ -857,9 +862,9 @@ async fn run(cli: Cli) -> Result<()> {
             check,
             write,
         } => surface::run(from, label, check, write),
-        Command::Open(t) => {
-            let thread = t.resolve().await?;
-            install::open_in_t3(&thread).await
+        Command::Open { client, target } => {
+            let thread = target.resolve().await?;
+            install::open_in_t3(&thread, client.as_deref()).await
         }
         Command::Pr { create, target } => {
             let thread = target.resolve().await?;

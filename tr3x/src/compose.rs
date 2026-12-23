@@ -1536,21 +1536,38 @@ impl Composer {
                 }
                 Err(e) => self.note(format!("{e:#}"), true),
             },
-            // Opening goes to the Mac this runs on. With a laptop or phone attached, which
-            // may be where this was typed, the note is a link to click there instead.
+            // Opening goes to T3 Code when the pane's owning app is on this Mac, or to the
+            // owning remote device explicitly through `rex open -C <owner>` (falling back to a
+            // clickable link when ownership is unknown or `rex open` fails).
             "open" => {
                 let link =
                     crate::link::thread(self.config.as_deref(), self.client.id(), &self.thread_id);
                 let key = self.thread_key();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    let done = if !crate::link::only_here().await {
-                        Done::Link(link)
-                    } else {
-                        match crate::install::open_in_t3(&key).await {
+                    let rex = crate::rex::Rex::find();
+                    let owner = match std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()) {
+                        Some(block) => rex.owner(&block).await.ok().flatten(),
+                        None => None,
+                    };
+                    let done = match owner {
+                        Some((_, true)) => match crate::install::open_in_t3(&key, None).await {
                             Ok(()) => Done::Note("Opened in T3 Code".into(), false),
                             Err(e) => Done::Note(format!("{e:#}"), true),
+                        },
+                        Some((client_id, false)) => {
+                            match rex.open_url(Some(&client_id), &link).await {
+                                Ok(()) => Done::Note("Opened on this device".into(), false),
+                                Err(_) => Done::Link(link),
+                            }
                         }
+                        None if crate::link::only_here().await => {
+                            match crate::install::open_in_t3(&key, None).await {
+                                Ok(()) => Done::Note("Opened in T3 Code".into(), false),
+                                Err(e) => Done::Note(format!("{e:#}"), true),
+                            }
+                        }
+                        None => Done::Link(link),
                     };
                     let _ = tx.send(done);
                 });

@@ -844,9 +844,23 @@ pub async fn doctor() -> Result<()> {
     Ok(())
 }
 
-/// Opens the thread in the T3 Code desktop app.
-pub async fn open_in_t3(thread: &str) -> Result<()> {
-    let (_, thread) = crate::t3::thread(thread)?;
+/// Opens the thread in T3 Code on this machine, or on the calling remote Rex device through
+/// `rex open` when `client` is attached over the network.
+pub async fn open_in_t3(thread: &str, client: Option<&str>) -> Result<()> {
+    let (env, thread) = crate::t3::thread(thread)?;
+    let rex = Rex::find();
+    let local = match client.filter(|c| !c.is_empty()) {
+        Some(id) => rex.client_is_local(id).await.unwrap_or(false),
+        None => true,
+    };
+    if !local {
+        let config = env.server_config().await.ok();
+        let url = crate::link::thread(config.as_ref(), &thread.env, &thread.thread);
+        return rex
+            .open_url(client, &url)
+            .await
+            .with_context(|| "Click the thread's title to open it on this device".to_string());
+    }
     let url = format!("t3code://threads/{}/{}", thread.env, thread.thread);
     let opener = if crate::platform::MAC {
         "/usr/bin/open"

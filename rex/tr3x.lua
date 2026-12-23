@@ -446,28 +446,20 @@ rex.bind("ctrl+cmd+[", "t3_parent")
 rex.bind("ctrl+cmd+]", "t3_child")
 rex.bind("ctrl+cmd+b", "t3_browse")
 
--- The client that ran an action, from the server's list: its principal says where it is.
-local function caller(ctx)
-  local r = rex.call("client.list", {})
-  for _, c in ipairs((r and r.clients) or {}) do
-    if c.client_id == ctx.client_id then return c end
-  end
-end
-
--- Opens T3 Code on this Mac. From a laptop or phone attached over the tailnet, opening it here
--- would open it on the wrong screen, so the thread's title, a link that device opens, does it.
+-- Opens the thread in T3 Code on this Mac, or on the calling remote device through `rex open`.
 rex.action{
   name = "t3_open",
   title = "Open Thread in T3 Code",
   category = "T3 Code",
   keywords = "t3 app desktop",
   run = function(ctx)
-    local c = caller(ctx)
-    if c and c.principal and c.principal.transport ~= "unix" then
-      error("Click the thread's title to open it on this device", 0)
-    end
     if not ctx.block_id then error(NO_THREAD, 0) end
-    tr3x(ctx, { "open" })
+    local argv = { "open" }
+    if ctx.client_id then
+      table.insert(argv, "--client")
+      table.insert(argv, ctx.client_id)
+    end
+    tr3x(ctx, argv)
   end,
 }
 
