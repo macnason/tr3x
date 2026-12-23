@@ -102,6 +102,26 @@ pub fn prune(
     (out, close)
 }
 
+/// Updates kept viewer entries for `window` after `session.transfer_window` moves it to
+/// `to_session`. Detached panes left in `from_session` are pruned once `from_session` closes.
+pub fn rehome(from_session: &str, window: &str, to_session: &str) {
+    let mut kept = load();
+    if rehome_entries(&mut kept, from_session, window, to_session) {
+        save(&kept);
+    }
+}
+
+fn rehome_entries(kept: &mut [Kept], from_session: &str, window: &str, to_session: &str) -> bool {
+    let mut changed = false;
+    for entry in kept {
+        if entry.session == from_session && entry.window == window {
+            entry.session = to_session.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The thread's kept panes, most recently shown first.
 pub fn for_thread(thread: &str) -> Vec<Kept> {
     let mut kept: Vec<Kept> = load()
@@ -148,5 +168,15 @@ mod tests {
         let (stay, close) = prune("s", kept, &alive, &windows, &HashSet::new());
         assert_eq!(stay.len(), 1);
         assert_eq!(close, ["orphan"]);
+    }
+
+    #[test]
+    fn rehome_updates_only_matching_session_and_window() {
+        let mut kept = vec![k("b1", "w1", 1), k("b2", "w2", 2)];
+        kept[1].session = "s2".into();
+        assert!(rehome_entries(&mut kept, "s", "w1", "s-new"));
+        assert!(!rehome_entries(&mut kept, "s", "w1", "s-new"));
+        assert_eq!(kept[0].session, "s-new");
+        assert_eq!(kept[1].session, "s2");
     }
 }

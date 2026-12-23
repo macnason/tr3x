@@ -513,12 +513,27 @@ impl Plan {
 /// thread; the window stays closed until T3 reports it settled, or until the thread changes if
 /// T3 won't. A machine whose `health` isn't ready gets no new window, and keeps the ones it has
 /// where they are, whatever its last known shell says.
+#[cfg(test)]
 pub fn plan(
     wants: &[Want],
     present: &[(String, String)],
     active: Option<&str>,
     group: &mut Group,
     health: &dyn Fn(&str) -> Health,
+) -> Plan {
+    plan_with_pending(wants, present, active, group, health, &HashSet::new())
+}
+
+/// Like [`plan`], suppressing creation of any missing window in `pending` (a thread whose
+/// live window is still waiting to transfer from a deferred source session). If a `pending`
+/// window was already adopted in the destination session, it is kept rather than closed.
+fn plan_with_pending(
+    wants: &[Want],
+    present: &[(String, String)],
+    active: Option<&str>,
+    group: &mut Group,
+    health: &dyn Fn(&str) -> Health,
+    pending: &HashSet<String>,
 ) -> Plan {
     let present_ids: HashSet<&str> = present.iter().map(|(id, _)| id.as_str()).collect();
     let wanted: HashMap<String, &Want> = wants.iter().map(|w| (w.key(), w)).collect();
@@ -616,7 +631,7 @@ pub fn plan(
                 }
                 order.push(Slot::Window(window.window_id.clone()));
             }
-            None if want.parked => {}
+            None if want.parked || pending.contains(&key) => {}
             None if health(&want.thread.env).ready => {
                 plan.create.push(want.clone());
                 order.push(Slot::New(key));
@@ -1051,6 +1066,7 @@ pub struct Syncer {
 }
 
 /// A session tr3x keeps: the merged one, or one machine's.
+#[derive(Clone)]
 pub struct SessionSpec {
     /// The key of its group in the state file: "" for the merged session, else the machine's id.
     pub key: String,
@@ -1087,11 +1103,18 @@ impl Syncer {
         }
         let id = self.rex.create_session(&spec.label).await?;
         // Recorded before anything else can fail, so a retry never makes a second session.
+        // Keep dismissed/summoned entries carried onto a fresh group; clear everything when
+        // replacing a session that went away.
         let group = self.state.groups.entry(spec.key.clone()).or_default();
-        *group = Group {
-            session_id: Some(id.clone()),
-            ..Group::default()
-        };
+        if group.session_id.is_some() {
+            *group = Group {
+                session_id: Some(id.clone()),
+                ..Group::default()
+            };
+        } else {
+            group.session_id = Some(id.clone());
+            group.windows.clear();
+        }
         self.persist()?;
         if self.first
             && spec.first
@@ -1203,8 +1226,260 @@ impl Syncer {
         }
     }
 
-    /// Closes a session tr3x made that the `sessions` setting no longer asks for. Its threads'
-    /// windows open again in the sessions that hold them now, and nothing is settled.
+    /// Moves live windows out of sessions being retired (such as when switching between one
+    /// merged session and a session per machine) into their destination sessions via Rex's
+    /// `session.transfer_window`, preserving running panes, scrollback and drafts.
+    ///
+    /// Returns [`TransferOutcome`]:
+    /// - `defer`: retired group keys whose destruction must wait (transient transfer failures,
+    ///   or paired machines that are not yet ready / have no destination spec yet). Confirmed
+    ///   unsupported servers (`method_not_found`) are NOT deferred so they fall back cleanly.
+    /// - `pending`: thread keys still alive in a deferred source session after a transient
+    ///   failure, which destination `reconcile` must skip creating so no duplicate pane opens.
+    pub async fn transfer_retired(
+        &mut self,
+        retired: &[String],
+        specs: &[(SessionSpec, Vec<Want>)],
+        envs: &[String],
+        health: &impl Fn(&str) -> Health,
+    ) -> Result<TransferOutcome> {
+        let mut outcome = TransferOutcome::default();
+        if retired.is_empty() {
+            return Ok(outcome);
+        }
+        let retired_live: HashMap<String, String> = if specs.is_empty() {
+            HashMap::new()
+        } else {
+            let sessions = self.rex.sessions().await?;
+            let live: HashSet<String> = sessions
+                .iter()
+                .filter_map(|s| s["session_id"].as_str().map(str::to_string))
+                .collect();
+            retired
+                .iter()
+                .filter_map(|key| {
+                    let sid = self.state.groups.get(key)?.session_id.as_ref()?;
+                    live.contains(sid).then(|| (key.clone(), sid.clone()))
+                })
+                .collect()
+        };
+
+        let mut dest_ids: HashMap<String, String> = HashMap::new();
+        let mut unsupported = false;
+        let mut changed = false;
+
+        // Transfer windows in each destination's wanted order so they arrive ordered.
+        for (target_spec, target_wants) in specs {
+            if unsupported {
+                break;
+            }
+            for want in target_wants {
+                // Don't move windows for a disconnected/unready machine even if its cached
+                // wants are still present; its source group stays deferred until it reconnects.
+                if envs.iter().any(|e| e == &want.thread.env) && !health(&want.thread.env).ready {
+                    continue;
+                }
+                let key = want.key();
+                let found = retired.iter().find_map(|old_key| {
+                    let from_session = retired_live.get(old_key)?;
+                    let window = self.state.groups.get(old_key)?.windows.get(&key)?;
+                    Some((old_key.clone(), from_session.clone(), window.clone()))
+                });
+                let Some((old_key, from_session, window)) = found else {
+                    continue;
+                };
+                let to_session = match dest_ids.get(&target_spec.key) {
+                    Some(id) => id.clone(),
+                    None => match self.session(target_spec).await {
+                        Ok(id) => {
+                            dest_ids.insert(target_spec.key.clone(), id.clone());
+                            id
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "tr3x: couldn't prepare session {}: {e:#}",
+                                target_spec.label
+                            );
+                            outcome.defer.insert(old_key);
+                            continue;
+                        }
+                    },
+                };
+                if to_session == from_session {
+                    continue;
+                }
+                // Stop watching the retiring session before moving windows out so its
+                // window_closed events don't wake a redundant reconcile.
+                self.watchers.remove(&from_session);
+                match self
+                    .rex
+                    .transfer_window(&from_session, &window.window_id, &to_session)
+                    .await
+                {
+                    Ok(()) => {
+                        if let Some(old_group) = self.state.groups.get_mut(&old_key) {
+                            old_group.windows.remove(&key);
+                        }
+                        self.state
+                            .groups
+                            .entry(target_spec.key.clone())
+                            .or_default()
+                            .windows
+                            .insert(key, window.clone());
+                        crate::viewer::rehome(&from_session, &window.window_id, &to_session);
+                        self.persist()?;
+                        changed = true;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        eprintln!(
+                            "tr3x: couldn't transfer window {} to {}: {msg}",
+                            window.window_id, to_session
+                        );
+                        if is_unsupported_transfer(&msg) {
+                            unsupported = true;
+                            break;
+                        }
+                        // Resolve actual ownership so a window closed before transfer doesn't
+                        // stay pending forever, while genuine transient errors defer for retry.
+                        if self
+                            .session_has_window(&to_session, &window.window_id)
+                            .await
+                            == Some(true)
+                        {
+                            if let Some(old_group) = self.state.groups.get_mut(&old_key) {
+                                old_group.windows.remove(&key);
+                            }
+                            self.state
+                                .groups
+                                .entry(target_spec.key.clone())
+                                .or_default()
+                                .windows
+                                .insert(key, window.clone());
+                            crate::viewer::rehome(&from_session, &window.window_id, &to_session);
+                            self.persist()?;
+                            changed = true;
+                        } else if self
+                            .session_has_window(&from_session, &window.window_id)
+                            .await
+                            == Some(false)
+                        {
+                            if let Some(old_group) = self.state.groups.get_mut(&old_key) {
+                                old_group.windows.remove(&key);
+                            }
+                            self.persist()?;
+                            changed = true;
+                        } else {
+                            outcome.defer.insert(old_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ready_dest = |thread_key: &str| -> Option<String> {
+            let env = thread_key.split('/').next()?;
+            if envs.iter().any(|e| e == env) && !health(env).ready {
+                return None;
+            }
+            Some(target_spec_for(thread_key, specs)?.key.clone())
+        };
+
+        // Carry dismissed and summoned entries for ready destinations, removing them from the
+        // old group so any remaining entries belong to machines not yet ready.
+        for old_key in retired {
+            let (move_dismissed, move_summoned) = {
+                let Some(old_group) = self.state.groups.get(old_key) else {
+                    continue;
+                };
+                let d: Vec<(String, String, String)> = old_group
+                    .dismissed
+                    .iter()
+                    .filter_map(|(k, v)| Some((ready_dest(k)?, k.clone(), v.clone())))
+                    .collect();
+                let s: Vec<(String, String, i64)> = old_group
+                    .summoned
+                    .iter()
+                    .filter_map(|(k, v)| Some((ready_dest(k)?, k.clone(), *v)))
+                    .collect();
+                (d, s)
+            };
+            for (dest_key, thread_key, at) in move_dismissed {
+                if let Some(old_group) = self.state.groups.get_mut(old_key) {
+                    old_group.dismissed.remove(&thread_key);
+                }
+                self.state
+                    .groups
+                    .entry(dest_key)
+                    .or_default()
+                    .dismissed
+                    .entry(thread_key)
+                    .or_insert(at);
+                changed = true;
+            }
+            for (dest_key, thread_key, at) in move_summoned {
+                if let Some(old_group) = self.state.groups.get_mut(old_key) {
+                    old_group.summoned.remove(&thread_key);
+                }
+                self.state
+                    .groups
+                    .entry(dest_key)
+                    .or_default()
+                    .summoned
+                    .entry(thread_key)
+                    .or_insert(at);
+                changed = true;
+            }
+            // If an offline/unready paired machine still has windows or records waiting in
+            // this source group (in either merged->per-machine or per-machine->merged), defer
+            // retiring it until that machine is ready and has a destination spec.
+            if let Some(old_group) = self.state.groups.get(old_key) {
+                let waiting_for_unready = old_group
+                    .windows
+                    .keys()
+                    .chain(old_group.dismissed.keys())
+                    .chain(old_group.summoned.keys())
+                    .any(|thread_key| {
+                        thread_key
+                            .split('/')
+                            .next()
+                            .is_some_and(|env| envs.iter().any(|e| e == env))
+                            && ready_dest(thread_key).is_none()
+                    });
+                if waiting_for_unready {
+                    outcome.defer.insert(old_key.clone());
+                }
+            }
+        }
+        // Invariant: any window still alive in a deferred source session must not be opened
+        // as a duplicate in a destination session (covers transient failures, cached wants for
+        // offline machines, and legacy unsupported-transfer fallback with mixed readiness).
+        for old_key in &outcome.defer {
+            if let Some(old_group) = self.state.groups.get(old_key) {
+                outcome.pending.extend(old_group.windows.keys().cloned());
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Whether `session` currently contains `window_id`, or `None` if Rex couldn't be queried.
+    async fn session_has_window(&self, session: &str, window_id: &str) -> Option<bool> {
+        let view = self.rex.inspect(session).await.ok()?;
+        Some(
+            view["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w["window_id"].as_str() == Some(window_id)),
+        )
+    }
+
+    /// Closes a session tr3x made that the `sessions` setting no longer asks for. Any windows
+    /// that weren't transferred open again in the sessions that hold them now, and nothing is
+    /// settled.
     pub async fn retire(&mut self, key: &str) -> Result<()> {
         let Some(group) = self.state.groups.remove(key) else {
             return Ok(());
@@ -1217,7 +1492,43 @@ impl Syncer {
         }
         Ok(())
     }
+}
 
+#[derive(Default)]
+pub struct TransferOutcome {
+    /// Retired group keys to keep alive until a retry or machine reconnect completes.
+    pub defer: BTreeSet<String>,
+    /// Thread keys still waiting in a deferred source session; skip creating them in
+    /// destinations so a transient failure never leaves duplicate tabs.
+    pub pending: HashSet<String>,
+}
+
+/// The destination session spec that owns `thread_key` (`<env>/<thread>`): the merged spec
+/// when present, else the per-machine spec matching `<env>`.
+fn target_spec_for<'a>(
+    thread_key: &str,
+    specs: &'a [(SessionSpec, Vec<Want>)],
+) -> Option<&'a SessionSpec> {
+    if let Some((merged, _)) = specs.iter().find(|(s, _)| s.key.is_empty()) {
+        return Some(merged);
+    }
+    let env = thread_key.split('/').next()?;
+    specs
+        .iter()
+        .find(|(s, _)| s.key == env)
+        .map(|(spec, _)| spec)
+}
+
+/// Whether a `session.transfer_window` error means the Rex server doesn't implement it yet.
+fn is_unsupported_transfer(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unknown method")
+        || lower.contains("method_not_found")
+        || lower.contains("not implemented")
+        || lower.contains("unimplemented")
+}
+
+impl Syncer {
     /// The windows in `ours` whose conversation pane runs something other than tr3x. Each
     /// pane is asked once: one seen running tr3x is remembered, so a pass with nothing new
     /// asks Rex nothing more. A pane that can't say is asked again next time.
@@ -1260,6 +1571,7 @@ impl Syncer {
     }
 
     /// Brings one session in line with `wants`. Returns whether anything changed.
+    #[allow(clippy::too_many_arguments)]
     pub async fn reconcile(
         &mut self,
         spec: &SessionSpec,
@@ -1268,6 +1580,7 @@ impl Syncer {
         envs: &[String],
         home: &str,
         health: &dyn Fn(&str) -> Health,
+        pending: &HashSet<String>,
     ) -> Result<bool> {
         let session = self.session(spec).await?;
         self.watch(&session, spec.env.as_deref());
@@ -1284,11 +1597,25 @@ impl Syncer {
         let windows = view["windows"].as_array().unwrap_or(&none);
         let group = self.state.groups.entry(spec.key.clone()).or_default();
         let mut extra = adopt(windows, group, known, envs, home);
+        let recovered: Vec<String> = pending
+            .iter()
+            .filter(|k| group.windows.contains_key(*k))
+            .cloned()
+            .collect();
         let ours: HashSet<String> = group
             .windows
             .values()
             .map(|w| w.window_id.clone())
             .collect();
+        if !recovered.is_empty() {
+            for (other_key, other) in &mut self.state.groups {
+                if other_key != &spec.key {
+                    for k in &recovered {
+                        other.windows.remove(k);
+                    }
+                }
+            }
+        }
         let dead = self.dead(&session, windows, &ours).await;
         if !dead.is_empty() {
             eprintln!(
@@ -1314,12 +1641,13 @@ impl Syncer {
                 .await?;
             return Ok(true);
         }
-        let mut plan = plan(
+        let mut plan = plan_with_pending(
             wants,
             &present,
             view["active_window_id"].as_str(),
             group,
             health,
+            pending,
         );
         self.closed.append(&mut plan.settle);
         plan.close.append(&mut extra);
@@ -2029,7 +2357,34 @@ async fn follow(
             })
             .cloned()
             .collect();
+        let transfer = if retired.is_empty() {
+            TransferOutcome::default()
+        } else {
+            match syncer
+                .transfer_retired(&retired, &specs, &envs, &health)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    eprintln!("tr3x: couldn't transfer windows from old sessions: {e:#}");
+                    TransferOutcome {
+                        defer: retired.iter().cloned().collect(),
+                        pending: retired
+                            .iter()
+                            .filter_map(|k| syncer.state.groups.get(k))
+                            .flat_map(|g| g.windows.keys().cloned())
+                            .collect(),
+                    }
+                }
+            }
+        };
+        if !transfer.defer.is_empty() {
+            rex_due = true;
+        }
         for key in retired {
+            if transfer.defer.contains(&key) {
+                continue;
+            }
             if let Err(e) = syncer.retire(&key).await {
                 eprintln!("tr3x: couldn't close an old session: {e:#}");
             }
@@ -2037,7 +2392,15 @@ async fn follow(
         let mut changed = false;
         for (spec, group_wants) in &specs {
             match syncer
-                .reconcile(spec, group_wants, &known, &envs, &home, &health)
+                .reconcile(
+                    spec,
+                    group_wants,
+                    &known,
+                    &envs,
+                    &home,
+                    &health,
+                    &transfer.pending,
+                )
                 .await
             {
                 Ok(c) => changed |= c,
@@ -3326,9 +3689,15 @@ mod tests {
             first: false,
         };
         syncer
-            .reconcile(&spec, &[a], &known, &["e".to_string()], "e", &|_| {
-                Health::READY
-            })
+            .reconcile(
+                &spec,
+                &[a],
+                &known,
+                &["e".to_string()],
+                "e",
+                &|_| Health::READY,
+                &HashSet::new(),
+            )
             .await
             .unwrap()
     }
@@ -3440,5 +3809,705 @@ mod tests {
         let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(on_disk["groups"][""]["dismissed"]["e/a"], "u1");
         assert_eq!(syncer.closed.len(), 1);
+    }
+
+    /// Switching between merged and per-machine sessions transfers live windows with
+    /// `session.transfer_window` in wanted order, preserves dismissed/summoned records, and
+    /// falls back cleanly when an older Rex server does not support the method.
+    #[tokio::test]
+    async fn switching_sessions_transfers_live_windows_and_preserves_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        // Fake Rex that handles `ls`, `api call session.create`, `api call session.transfer_window`,
+        // and `api call session.destroy`, recording calls to `$d/calls`.
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+case "$2" in
+  ls)
+    cat "$d/ls.json"
+    ;;
+  api)
+    case "$4" in
+      session.create)
+        n=$(cat "$d/next_sid" 2>/dev/null || echo 10)
+        echo $((n + 1)) > "$d/next_sid"
+        echo "{\"session_id\":\"s$n\"}"
+        ;;
+      session.transfer_window)
+        if [ -f "$d/fail_transfer" ]; then
+          echo "unknown method: session.transfer_window" >&2
+          exit 1
+        fi
+        echo '{"revision":2,"to_revision":2}'
+        ;;
+      session.destroy)
+        echo '{}'
+        ;;
+    esac
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [{"session_id": "s1", "label": "T3 Code"}]}).to_string(),
+        )
+        .unwrap();
+
+        let file = dir.path().join("state.json");
+        let mut state = State {
+            version: 2,
+            ..State::default()
+        };
+        let mut merged = Group {
+            session_id: Some("s1".into()),
+            ..Group::default()
+        };
+        merged.windows.insert("e1/t1".into(), win("w1", "One"));
+        merged.windows.insert("e1/t2".into(), win("w2", "Two"));
+        merged.windows.insert("e2/t3".into(), win("w3", "Three"));
+        merged.dismissed.insert("e1/d1".into(), "u1".into());
+        merged.summoned.insert("e2/s1".into(), 999);
+        state.groups.insert(String::new(), merged);
+
+        let mut syncer = Syncer {
+            rex: Rex { bin: bin.clone() },
+            exe: PathBuf::from("tr3x"),
+            disk: Disk::at(file.clone(), State::default()),
+            state,
+            first: false,
+            watchers: HashMap::new(),
+            closed: Vec::new(),
+            verified: HashMap::new(),
+            active: HashMap::new(),
+        };
+        let specs = vec![
+            (
+                SessionSpec {
+                    key: "e1".into(),
+                    label: "T3 Code · mac".into(),
+                    env: None,
+                    first: true,
+                },
+                vec![want("e1/t2", "Two"), want("e1/t1", "One")],
+            ),
+            (
+                SessionSpec {
+                    key: "e2".into(),
+                    label: "T3 Code · box".into(),
+                    env: Some("e2".into()),
+                    first: false,
+                },
+                vec![want("e2/t3", "Three")],
+            ),
+        ];
+        let envs = vec!["e1".to_string(), "e2".to_string()];
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &specs, &envs, &|_| Health::READY)
+            .await
+            .unwrap();
+        assert!(outcome.defer.is_empty());
+        assert!(outcome.pending.is_empty());
+        syncer.retire("").await.unwrap();
+
+        // Both per-machine groups received their live windows and carried metadata.
+        assert!(!syncer.state.groups.contains_key(""));
+        assert_eq!(syncer.state.groups["e1"].windows["e1/t1"].window_id, "w1");
+        assert_eq!(syncer.state.groups["e1"].windows["e1/t2"].window_id, "w2");
+        assert_eq!(syncer.state.groups["e1"].dismissed["e1/d1"], "u1");
+        assert_eq!(syncer.state.groups["e2"].windows["e2/t3"].window_id, "w3");
+        assert_eq!(syncer.state.groups["e2"].summoned["e2/s1"], 999);
+
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let transfers: Vec<&str> = calls
+            .lines()
+            .filter(|l| l.contains("session.transfer_window"))
+            .collect();
+        // Transferred in destination wanted order: w2 before w1, then w3.
+        assert_eq!(transfers.len(), 3);
+        assert!(transfers[0].contains("\"window_id\":\"w2\""));
+        assert!(transfers[1].contains("\"window_id\":\"w1\""));
+        assert!(transfers[2].contains("\"window_id\":\"w3\""));
+        assert!(calls.contains("session.destroy"));
+
+        // Older Rex without session.transfer_window: stops on unsupported error without panicking
+        // and does NOT defer retirement so destructive fallback still opens tabs fresh.
+        std::fs::write(dir.path().join("fail_transfer"), "").unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [
+                {"session_id": "s10", "label": "T3 Code · mac"},
+                {"session_id": "s11", "label": "T3 Code · box"},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let merged_spec = vec![(
+            SessionSpec {
+                key: String::new(),
+                label: "T3 Code".into(),
+                env: None,
+                first: true,
+            },
+            vec![
+                want("e1/t2", "Two"),
+                want("e1/t1", "One"),
+                want("e2/t3", "Three"),
+            ],
+        )];
+        let outcome = syncer
+            .transfer_retired(&["e1".into(), "e2".into()], &merged_spec, &envs, &|_| {
+                Health::READY
+            })
+            .await
+            .unwrap();
+        assert!(outcome.defer.is_empty());
+        assert!(outcome.pending.is_empty());
+        // Stopped after the first unsupported error instead of hammering Rex for every window.
+        let calls_after = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let transfers_after = calls_after
+            .lines()
+            .filter(|l| l.contains("session.transfer_window"))
+            .count();
+        assert_eq!(transfers_after, 4);
+        assert!(syncer.state.groups[""].windows.is_empty());
+        // Dismissed/summoned still carried over to the merged group.
+        assert_eq!(syncer.state.groups[""].dismissed["e1/d1"], "u1");
+        assert_eq!(syncer.state.groups[""].summoned["e2/s1"], 999);
+    }
+
+    /// Transient transfer failures and offline paired machines defer retiring the source
+    /// session in both directions (merged->per-machine and per-machine->merged), and pending
+    /// transfers are excluded from destination reconciliation so no duplicate panes open.
+    #[tokio::test]
+    async fn transient_errors_and_offline_machines_defer_retiring_source_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+case "$2" in
+  ls)
+    cat "$d/ls.json"
+    ;;
+  session)
+    # Inspect by session id: s1 holds w2 (still alive during transient conflict) and w3,
+    # unless $d/missing_w2 marks w2 already closed; s20 holds w1.
+    case "$4" in
+      s1)
+        if [ -f "$d/missing_w2" ]; then
+          echo '{"session_id":"s1","windows":[{"window_id":"w3","label":"Three","layers":[{"blocks":[{"block_id":"b3","label":"t3:e2/t3"}]}]}]}'
+        else
+          echo '{"session_id":"s1","windows":[{"window_id":"w2","label":"Two","layers":[{"blocks":[{"block_id":"b2","label":"t3:e1/t2"}]}]},{"window_id":"w3","label":"Three","layers":[{"blocks":[{"block_id":"b3","label":"t3:e2/t3"}]}]}]}'
+        fi
+        ;;
+      s20)
+        echo '{"session_id":"s20","windows":[{"window_id":"w1","label":"One","layers":[{"blocks":[{"block_id":"b1","label":"t3:e1/t1"}]}]}]}'
+        ;;
+      *)
+        echo "{\"session_id\":\"$4\",\"windows\":[]}"
+        ;;
+    esac
+    ;;
+  block)
+    echo '{"child":{"path":"/opt/tr3x/tr3x"}}'
+    ;;
+  do)
+    cat > /dev/null
+    echo '{}'
+    ;;
+  api)
+    case "$4" in
+      session.create)
+        n=$(cat "$d/next_sid" 2>/dev/null || echo 20)
+        echo $((n + 1)) > "$d/next_sid"
+        echo "{\"session_id\":\"s$n\"}"
+        ;;
+      session.transfer_window)
+        if [ -f "$d/fail_w2" ] && echo "$5" | grep -q '"window_id":"w2"'; then
+          echo "conflict: block is still starting" >&2
+          exit 1
+        fi
+        echo '{"revision":2,"to_revision":2}'
+        ;;
+    esac
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [{"session_id": "s1", "label": "T3 Code"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("fail_w2"), "").unwrap();
+
+        let file = dir.path().join("state.json");
+        let mut state = State {
+            version: 2,
+            ..State::default()
+        };
+        let mut merged = Group {
+            session_id: Some("s1".into()),
+            ..Group::default()
+        };
+        merged.windows.insert("e1/t1".into(), win("w1", "One"));
+        merged.windows.insert("e1/t2".into(), win("w2", "Two"));
+        merged.windows.insert("e2/t3".into(), win("w3", "Three"));
+        merged.dismissed.insert("e2/d2".into(), "u2".into());
+        state.groups.insert(String::new(), merged);
+
+        let mut syncer = Syncer {
+            rex: Rex { bin },
+            exe: PathBuf::from("tr3x"),
+            disk: Disk::at(file, State::default()),
+            state,
+            first: false,
+            watchers: HashMap::new(),
+            closed: Vec::new(),
+            verified: HashMap::new(),
+            active: HashMap::new(),
+        };
+        let envs = vec!["e1".to_string(), "e2".to_string()];
+        let e2_offline = |env: &str| {
+            if env == "e2" {
+                Health {
+                    ready: false,
+                    offline: true,
+                }
+            } else {
+                Health::READY
+            }
+        };
+
+        // Pass 1 (merged -> per-machine): e2 is offline (omitted from specs), and w2 hits a
+        // transient conflict. w1 moves to e1; w2 is marked pending so reconcile doesn't create
+        // a duplicate window for e1/t2; e2's w3/dismissed stay in "" and "" is deferred.
+        let only_e1 = vec![(
+            SessionSpec {
+                key: "e1".into(),
+                label: "T3 Code · mac".into(),
+                env: None,
+                first: true,
+            },
+            vec![want("e1/t1", "One"), want("e1/t2", "Two")],
+        )];
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &only_e1, &envs, &e2_offline)
+            .await
+            .unwrap();
+        assert!(outcome.defer.contains(""));
+        assert!(outcome.pending.contains("e1/t2"));
+        assert_eq!(syncer.state.groups["e1"].windows["e1/t1"].window_id, "w1");
+        assert!(syncer.state.groups[""].windows.contains_key("e1/t2"));
+        assert!(syncer.state.groups[""].windows.contains_key("e2/t3"));
+        assert_eq!(syncer.state.groups[""].dismissed["e2/d2"], "u2");
+
+        // Reconciling e1 with pending passed directly keeps full wants (so an already-present
+        // window is never closed) while suppressing creation of the missing pending e1/t2.
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [
+                {"session_id": "s1", "label": "T3 Code"},
+                {"session_id": "s20", "label": "T3 Code · mac"},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let known: HashSet<String> = ["e1/t1", "e1/t2"].into_iter().map(String::from).collect();
+        syncer
+            .reconcile(
+                &only_e1[0].0,
+                &only_e1[0].1,
+                &known,
+                &envs,
+                "e1",
+                &e2_offline,
+                &outcome.pending,
+            )
+            .await
+            .unwrap();
+        assert!(!syncer.state.groups["e1"].windows.contains_key("e1/t2"));
+
+        // Pass 2: w2's conflict clears, so w2 transfers; e2 is still offline, so "" stays deferred.
+        std::fs::remove_file(dir.path().join("fail_w2")).unwrap();
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &only_e1, &envs, &e2_offline)
+            .await
+            .unwrap();
+        assert!(outcome.defer.contains(""));
+        assert!(!outcome.pending.contains("e1/t2"));
+        assert!(outcome.pending.contains("e2/t3"));
+        assert_eq!(syncer.state.groups["e1"].windows["e1/t2"].window_id, "w2");
+        assert!(!syncer.state.groups[""].windows.contains_key("e1/t2"));
+        assert!(syncer.state.groups[""].windows.contains_key("e2/t3"));
+
+        // Pass 3: e2 reconnects and gets its spec; w3 and dismissed move over, and "" can retire.
+        let both = vec![
+            only_e1[0].clone(),
+            (
+                SessionSpec {
+                    key: "e2".into(),
+                    label: "T3 Code · box".into(),
+                    env: Some("e2".into()),
+                    first: false,
+                },
+                vec![want("e2/t3", "Three")],
+            ),
+        ];
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &both, &envs, &|_| Health::READY)
+            .await
+            .unwrap();
+        assert!(outcome.defer.is_empty());
+        assert_eq!(syncer.state.groups["e2"].windows["e2/t3"].window_id, "w3");
+        assert_eq!(syncer.state.groups["e2"].dismissed["e2/d2"], "u2");
+        assert!(syncer.state.groups[""].windows.is_empty());
+        syncer.state.groups.remove("");
+
+        // Pass 4 (reverse direction: per-machine -> merged while e2 is offline WITH cached
+        // wants still present): e1 transfers to merged and can retire, while e2's live window
+        // does NOT transfer while unready and stays deferred & pending in "e2".
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [
+                {"session_id": "s20", "label": "T3 Code · mac"},
+                {"session_id": "s21", "label": "T3 Code · box"},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let merged_with_cached_e2 = vec![(
+            SessionSpec {
+                key: String::new(),
+                label: "T3 Code".into(),
+                env: None,
+                first: true,
+            },
+            vec![
+                want("e1/t1", "One"),
+                want("e1/t2", "Two"),
+                want("e2/t3", "Three"),
+            ],
+        )];
+        let outcome = syncer
+            .transfer_retired(
+                &["e1".into(), "e2".into()],
+                &merged_with_cached_e2,
+                &envs,
+                &e2_offline,
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.defer.contains("e1"));
+        assert!(outcome.defer.contains("e2"));
+        assert!(outcome.pending.contains("e2/t3"));
+        assert_eq!(syncer.state.groups[""].windows["e1/t1"].window_id, "w1");
+        assert!(!syncer.state.groups[""].windows.contains_key("e2/t3"));
+        assert_eq!(syncer.state.groups["e2"].windows["e2/t3"].window_id, "w3");
+        assert_eq!(syncer.state.groups["e2"].dismissed["e2/d2"], "u2");
+
+        // Once e2 becomes ready, w3 and dismissed move into merged and "e2" is ready to retire.
+        let outcome = syncer
+            .transfer_retired(&["e2".into()], &merged_with_cached_e2, &envs, &|_| {
+                Health::READY
+            })
+            .await
+            .unwrap();
+        assert!(outcome.defer.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert_eq!(syncer.state.groups[""].windows["e2/t3"].window_id, "w3");
+        assert_eq!(syncer.state.groups[""].dismissed["e2/d2"], "u2");
+    }
+
+    /// A window closed before transfer is pruned instead of retrying forever, and on a legacy
+    /// server without `session.transfer_window` an offline machine keeps the source alive while
+    /// suppressing duplicate creation for every window still inside it.
+    #[tokio::test]
+    async fn closed_source_windows_prune_and_legacy_mixed_readiness_avoids_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+d=$(dirname "$0")
+case "$2" in
+  ls)
+    cat "$d/ls.json"
+    ;;
+  session)
+    # w_gone is absent from both s1 and s30.
+    echo "{\"session_id\":\"$4\",\"windows\":[]}"
+    ;;
+  api)
+    case "$4" in
+      session.create)
+        n=$(cat "$d/next_sid" 2>/dev/null || echo 30)
+        echo $((n + 1)) > "$d/next_sid"
+        echo "{\"session_id\":\"s$n\"}"
+        ;;
+      session.transfer_window)
+        if [ -f "$d/unsupported" ]; then
+          echo "unknown method: session.transfer_window" >&2
+          exit 1
+        fi
+        echo "not_found: window_id not in session" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [{"session_id": "s1", "label": "T3 Code"}]}).to_string(),
+        )
+        .unwrap();
+
+        let file = dir.path().join("state.json");
+        let mut state = State {
+            version: 2,
+            ..State::default()
+        };
+        let mut merged = Group {
+            session_id: Some("s1".into()),
+            ..Group::default()
+        };
+        merged.windows.insert("e1/t1".into(), win("w_gone", "One"));
+        state.groups.insert(String::new(), merged);
+
+        let mut syncer = Syncer {
+            rex: Rex { bin },
+            exe: PathBuf::from("tr3x"),
+            disk: Disk::at(file, State::default()),
+            state,
+            first: false,
+            watchers: HashMap::new(),
+            closed: Vec::new(),
+            verified: HashMap::new(),
+            active: HashMap::new(),
+        };
+        let envs = vec!["e1".to_string(), "e2".to_string()];
+        let specs = vec![(
+            SessionSpec {
+                key: "e1".into(),
+                label: "T3 Code · mac".into(),
+                env: None,
+                first: true,
+            },
+            vec![want("e1/t1", "One")],
+        )];
+
+        // w_gone is missing in Rex: pruned from state, not deferred and not pending.
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &specs, &envs, &|_| Health::READY)
+            .await
+            .unwrap();
+        assert!(outcome.defer.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert!(!syncer.state.groups[""].windows.contains_key("e1/t1"));
+
+        // Legacy Rex (unsupported transfer) with mixed readiness: e2 is offline so "" stays
+        // deferred; BOTH e1/t1 and e2/t2 remain pending so e1 won't open a duplicate while ""
+        // still holds e1/t1's live pane.
+        std::fs::write(dir.path().join("unsupported"), "").unwrap();
+        syncer
+            .state
+            .groups
+            .get_mut("")
+            .unwrap()
+            .windows
+            .insert("e1/t1".into(), win("w1", "One"));
+        syncer
+            .state
+            .groups
+            .get_mut("")
+            .unwrap()
+            .windows
+            .insert("e2/t2".into(), win("w2", "Two"));
+        let e2_offline = |env: &str| {
+            if env == "e2" {
+                Health {
+                    ready: false,
+                    offline: true,
+                }
+            } else {
+                Health::READY
+            }
+        };
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &specs, &envs, &e2_offline)
+            .await
+            .unwrap();
+        assert!(outcome.defer.contains(""));
+        assert!(outcome.pending.contains("e1/t1"));
+        assert!(outcome.pending.contains("e2/t2"));
+
+        // Switching to per-machine when ALL paired machines are disconnected (zero destination
+        // specs) still defers retiring the merged session so live tabs aren't destroyed.
+        let all_offline = |_: &str| Health {
+            ready: false,
+            offline: true,
+        };
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &[], &envs, &all_offline)
+            .await
+            .unwrap();
+        assert!(outcome.defer.contains(""));
+        assert!(outcome.pending.contains("e1/t1"));
+        assert!(outcome.pending.contains("e2/t2"));
+    }
+
+    /// If Rex actually moved a window even though the transfer response and both ownership
+    /// probes timed out, destination reconciliation adopts the moved window and keeps it alive
+    /// (instead of closing it because the thread was marked pending), and removes the stale
+    /// entry from the deferred source group.
+    #[tokio::test]
+    async fn ambiguous_transfer_that_succeeded_on_server_is_adopted_and_kept_alive() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        let w1_json = FakeRex::window("w1", "e1/t1").to_string();
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+case "$2" in
+  ls)
+    cat "$d/ls.json"
+    ;;
+  session)
+    if [ -f "$d/fail_inspect" ]; then
+      echo "timed out" >&2
+      exit 1
+    fi
+    if [ "$4" = "s40" ]; then
+      echo '{{"session_id":"s40","windows":[{w1_json}]}}'
+    else
+      echo "{{\"session_id\":\"$4\",\"windows\":[]}}"
+    fi
+    ;;
+  block)
+    echo '{{"child":{{"path":"/opt/tr3x/tr3x"}}}}'
+    ;;
+  do)
+    cat > /dev/null
+    echo '{{}}'
+    ;;
+  api)
+    case "$4" in
+      session.create)
+        echo '{{"session_id":"s40"}}'
+        ;;
+      session.transfer_window)
+        # Server moved w1 to s40, then the response timed out.
+        echo "timed out" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [{"session_id": "s1", "label": "T3 Code"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("fail_inspect"), "").unwrap();
+
+        let file = dir.path().join("state.json");
+        let mut state = State {
+            version: 2,
+            ..State::default()
+        };
+        let mut merged = Group {
+            session_id: Some("s1".into()),
+            ..Group::default()
+        };
+        merged.windows.insert("e1/t1".into(), win("w1", "A"));
+        state.groups.insert(String::new(), merged);
+
+        let mut syncer = Syncer {
+            rex: Rex { bin },
+            exe: PathBuf::from("tr3x"),
+            disk: Disk::at(file, State::default()),
+            state,
+            first: false,
+            watchers: HashMap::new(),
+            closed: Vec::new(),
+            verified: HashMap::new(),
+            active: HashMap::new(),
+        };
+        let envs = vec!["e1".to_string()];
+        let specs = vec![(
+            SessionSpec {
+                key: "e1".into(),
+                label: "T3 Code · mac".into(),
+                env: None,
+                first: true,
+            },
+            vec![want("e1/t1", "A")],
+        )];
+
+        // Transfer response and both ownership probes time out -> deferred & pending.
+        let outcome = syncer
+            .transfer_retired(&[String::new()], &specs, &envs, &|_| Health::READY)
+            .await
+            .unwrap();
+        assert!(outcome.defer.contains(""));
+        assert!(outcome.pending.contains("e1/t1"));
+
+        // Destination reconcile succeeds once Rex answers inspect: w1 is already in s40, so
+        // it is adopted and kept (NOT closed!), and removed from the deferred source group.
+        std::fs::remove_file(dir.path().join("fail_inspect")).unwrap();
+        std::fs::write(
+            dir.path().join("ls.json"),
+            json!({"sessions": [
+                {"session_id": "s1", "label": "T3 Code"},
+                {"session_id": "s40", "label": "T3 Code · mac"},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let known: HashSet<String> = ["e1/t1".to_string()].into();
+        let changed = syncer
+            .reconcile(
+                &specs[0].0,
+                &specs[0].1,
+                &known,
+                &envs,
+                "e1",
+                &|_| Health::READY,
+                &outcome.pending,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !changed,
+            "adopted window should stay alive with no close or create"
+        );
+        assert_eq!(syncer.state.groups["e1"].windows["e1/t1"].window_id, "w1");
+        assert!(!syncer.state.groups[""].windows.contains_key("e1/t1"));
     }
 }

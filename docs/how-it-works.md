@@ -72,8 +72,10 @@ machine it's paired with, and draws what T3 says into one Rex session.
   `tr3x env rename` gives it; pairing over SSH names it after the SSH host.
 - **A session each.** With `"sessions": "per-machine"` in `~/.config/tr3x/settings.json`
   (`tr3x sessions per-machine`), each machine gets **T3 Code · its name**, and a New Tab there
-  starts on that machine. Rex can't move a window between sessions, so switching closes
-  tr3x's old sessions without settling anything and opens the tabs again in the new ones.
+  starts on that machine. Switching between merged and per-machine transfers each live tab
+  into its destination session with Rex's `session.transfer_window` (keeping running panes,
+  scrollback and drafts intact), falling back to reopening them on older Rex servers without
+  settling anything.
 - **Out of reach.** Sync creates, closes or settles a machine's windows only once that
   machine's shell has caught up on its current connection. Until then its windows stay where
   they are, and after 30 seconds out of reach they read `(offline)`. A window closed while its
