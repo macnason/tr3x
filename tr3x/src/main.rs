@@ -267,6 +267,9 @@ enum Command {
         #[arg(long, env = "REX_BLOCK")]
         block: String,
     },
+    /// Open the thread's folder in Rex's native file browser beside the thread.
+    #[command(hide = true)]
+    Files(Target),
     /// The browser pane without terminal-browser: offers to install it, then opens `url`.
     #[command(hide = true)]
     BrowserPane { url: String },
@@ -873,6 +876,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Links(t) => browse::print_items(&t.resolve().await?).await,
         Command::Browse { url, block } => browse::open(&block, &url).await,
+        Command::Files(t) => {
+            let thread = t.resolve().await?;
+            let block = t.block.context("run this in a T3 window in Rex")?;
+            browse::open_files(&block, &thread).await
+        }
         Command::BrowserPane { url } => browse::pane(url).await,
         Command::PrPane { thread, create } => pr::pane(thread, create).await,
         Command::Which(t) => {

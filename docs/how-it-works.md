@@ -240,6 +240,10 @@ machine it's paired with, and draws what T3 says into one Rex session.
   any system libraries Chromium still needs.
 - terminal-browser runs with `DO_NOT_TRACK=1`, so its usage telemetry stays off.
   `tr3x doctor` says whether it's installed.
+- **File browser.** `/files` and **Browse Thread Files** (`t3_files`) split off the right of the
+  window with Rex 1.1.0's native `com.superlogical.fs.browser` block pointed at the thread's
+  worktree or project folder (local threads only). Running it again focuses the existing file
+  browser block in that window.
 
 ## Other devices
 
@@ -490,7 +494,8 @@ its tab open, its conversation pane forwards each `localhost`, `127.0.0.1`, `0.0
 tries, then none. A port in use on this Mac is left alone, and so are the ports databases,
 Docker and the kubelet listen on, since a page in a browser here could reach them. The forward
 runs under a shell that holds a pipe from the pane and stops it cleanly with `SIGTERM` when the
-pipe closes, so a pane that's killed leaves no forward or tunnel block behind. A laptop or phone
+pipe closes (escalating to `SIGKILL` if the process hangs past ~1.5 s), so normal shutdown removes
+the forward and its remote tunnel block (a forced `SIGKILL` can still leave a tunnel block behind). A laptop or phone
 ⌘-clicking the link gets Rex's own forward to this Mac, which runs on through this one.
 Machines paired only by a link have neither an SSH host nor a Rex host, so they get none.
 

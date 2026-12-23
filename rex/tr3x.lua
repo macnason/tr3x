@@ -4,12 +4,16 @@ local TR3X = "@TR3X@"
 -- The Rex, T3 and state directory install found, for everything tr3x runs from here.
 local ENV = { TR3X_REX = "@REX@", T3CODE_HOME = "@T3HOME@", TR3X_STATE_DIR = "@STATE@" }
 
--- Sync keeps the T3 Code session in step with T3, and starts as this file loads. A sync that's
--- already running holds a lock, so the one each reload starts leaves at once.
+-- Sync keeps the T3 Code session in step with T3, and starts once config finishes loading. A
+-- sync that's already running holds a lock, so the one each reload starts leaves at once.
 local function sync()
   rex.exec.start({ TR3X, "sync", "--log" }, { env = ENV, detach = true, stdout = false, stderr = false })
 end
-sync()
+if rex.after then
+  rex.after(0, sync)
+else
+  sync()
+end
 
 -- A pane runs with the Rex server's environment, so the paths above go on its command line.
 local function pane(args)

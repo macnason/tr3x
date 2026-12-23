@@ -1610,8 +1610,13 @@ impl Syncer {
         if !recovered.is_empty() {
             for (other_key, other) in &mut self.state.groups {
                 if other_key != &spec.key {
+                    let from_session = other.session_id.clone();
                     for k in &recovered {
-                        other.windows.remove(k);
+                        if let Some(old) = other.windows.remove(k)
+                            && let Some(from_session) = from_session.as_deref()
+                        {
+                            crate::viewer::rehome(from_session, &old.window_id, &session);
+                        }
                     }
                 }
             }

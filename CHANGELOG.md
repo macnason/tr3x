@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Native session restoration (OSC 7577) and live theme switching (OSC 11).** Conversation panes now report signed OSC 7577 resume commands so Rex restores live T3 threads directly across server restarts instead of dropping to a bare shell. Reply also watches Rex 1.1.0+'s asynchronous OSC 11 background replies and redraws immediately when switching light/dark themes.
+- **Live tab transfers when switching sessions (`session.transfer_window`).** Switching between `merged` and `per-machine` sessions moves live thread tabs in place instead of closing and recreating them — preserving scrollback, running panes, Reply resize tracking, and Leaf viewer metadata — while falling back cleanly on older Rex servers and preserving offline machines' tabs.
+- **Open threads on remote Rex devices (`rex open`) and forward ports over Rex hosts (`rex forward`).** `/open`, **Open Thread in T3 Code**, and Find Thread's `⌥Enter` now open threads directly on the calling remote Rex device via `rex open` (falling back to a clickable link when unknown or unavailable). Automatic `localhost` dev-server forwarding now works for machines paired through a Rex host (`rex forward new`) as well as SSH hosts.
+- **Browse Thread Files (`/files`).** `/files` and **Browse Thread Files** open the thread's worktree or project folder in Rex 1.1.0's native file browser (`com.superlogical.fs.browser`) beside the thread. `rex/tr3x.lua` also uses `rex.after(0, ...)` when available so sync starts cleanly after config load.
+
 ## 0.3.0
 
 - **Leaf beside the thread, alongside terminal-browser.** With [Leaf](https://github.com/DeepanshuMishraa/leaf) installed, **Open…** (⌃⌘B) lists what the conversation touched last first and opens more than pages: the thread's changes as a side-by-side diff, its pull request, a simulator, and the Markdown, PDFs, Office files and pictures the thread mentions. One pane shows at a time; the last four Leaf panes keep running out of sight, listed first under **Open…**, so going back to a document, diff or simulator is instant and finds it as you left it.
