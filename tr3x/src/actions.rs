@@ -219,6 +219,14 @@ pub const ALL: &[Action] = &[
         ..NONE
     },
     Action {
+        id: "t3_files",
+        title: "Browse Thread Files",
+        keywords: "t3 files folder directory browser worktree explorer",
+        args: &["files"],
+        slash: slash("files", "Browse this thread's folder beside it", None),
+        ..NONE
+    },
+    Action {
         id: "t3_pr",
         title: "Show Pull Request",
         keywords: "t3 pr github review merge checks comments drawer",

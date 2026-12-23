@@ -1609,6 +1609,17 @@ impl Composer {
                     Err(_) => self.note("Run this in Rex", true),
                 }
             }
+            // The thread's folder in Rex's native file browser beside the thread.
+            "files" => {
+                let key = self.thread_key();
+                match std::env::var("REX_BLOCK") {
+                    Ok(block) => self.spawn(async move {
+                        crate::browse::open_files(&block, &key).await?;
+                        Ok(String::new())
+                    }),
+                    Err(_) => self.note("Run this in Rex", true),
+                }
+            }
             "pr" if matches!(arg, "" | "create") => {
                 let key = self.thread_key();
                 let create = arg == "create";

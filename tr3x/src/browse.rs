@@ -32,6 +32,10 @@ const LABEL: &str = "Viewer";
 const OLD_LABELS: [&str; 2] = ["Browser", "Beside"];
 /// The thread's share of the window beside the browser.
 const RATIO: f64 = 0.42;
+/// The native Rex file browser pane's label, flavor and split ratio.
+const FILES_LABEL: &str = "Files";
+const FILES_FLAVOR: &str = "com.superlogical.fs.browser";
+const FILES_RATIO: f64 = 0.55;
 /// How many links the picker lists.
 const MOST: usize = 40;
 /// How long terminal-browser and `ps` get to answer.
@@ -250,19 +254,121 @@ pub async fn items(thread: &str) -> Result<Vec<Value>> {
 /// The thread's changes, pull request and a simulator, when Leaf can show them.
 pub async fn extras(client: &t3client::env::Env, state: &ThreadState) -> Vec<Value> {
     let thread = state.thread();
-    let folder = match thread["worktreePath"].as_str() {
-        Some(dir) => Some(dir.to_string()),
-        None => match (thread["projectId"].as_str(), client.shell().await) {
-            (Some(id), Ok(shell)) => shell
-                .projects
-                .iter()
-                .find(|p| p["id"] == id)
-                .and_then(|p| p["workspaceRoot"].as_str())
-                .map(String::from),
-            _ => None,
-        },
-    };
+    let folder = thread_folder(client, thread).await;
     crate::leaf::extras(thread, folder.as_deref()).await
+}
+
+/// The thread's worktree or project folder on its machine.
+async fn thread_folder(client: &t3client::env::Env, thread: &Value) -> Option<String> {
+    if let Some(dir) = thread["worktreePath"].as_str() {
+        return Some(dir.to_string());
+    }
+    let id = thread["projectId"].as_str()?;
+    let shell = client.shell().await.ok()?;
+    shell
+        .projects
+        .iter()
+        .find(|p| p["id"] == id)
+        .and_then(|p| p["workspaceRoot"].as_str())
+        .map(String::from)
+}
+
+/// Opens the thread's folder in Rex's native file browser (`com.superlogical.fs.browser`,
+/// Rex 1.1.0+) beside the window holding `block`, or focuses one already open there.
+pub async fn open_files(block: &str, thread: &str) -> Result<()> {
+    let (client, r) = t3::thread(thread)?;
+    if !client.is_local() {
+        bail!("File browser only opens folders on this machine");
+    }
+    let folder = match client.shell().await {
+        Ok(shell) => {
+            if let Some(t) = shell.threads.iter().find(|t| t["id"] == r.thread) {
+                t["worktreePath"].as_str().map(String::from).or_else(|| {
+                    let pid = t["projectId"].as_str()?;
+                    shell
+                        .projects
+                        .iter()
+                        .find(|p| p["id"] == pid)
+                        .and_then(|p| p["workspaceRoot"].as_str())
+                        .map(String::from)
+                })
+            } else {
+                let state = client.thread(&r.thread, false).await?;
+                thread_folder(&client, state.thread()).await
+            }
+        }
+        Err(_) => {
+            let state = client.thread(&r.thread, false).await?;
+            thread_folder(&client, state.thread()).await
+        }
+    };
+    let dir = folder.context("This thread has no folder")?;
+    let path = Path::new(&dir);
+    if !path.is_absolute() || !path.is_dir() {
+        bail!("This thread's folder isn't on this machine");
+    }
+    let _lock = crate::terminal_browser::lock(
+        &crate::state::dir().join("browse-open.lock"),
+        Duration::from_secs(5),
+    )
+    .await
+    .context("Another pane is still opening; try again")?;
+    let rex = Rex::find();
+    let session = rex
+        .session_of(block)
+        .await
+        .context("Couldn't find this pane in Rex")?;
+    let window = find_window(&rex, &session, |w| {
+        blocks(w).any(|b| b["block_id"] == block)
+    })
+    .await?;
+    if let Some(pane) = blocks(&window)
+        .find(|b| b["flavor"] == FILES_FLAVOR)
+        .and_then(|b| b["block_id"].as_str())
+    {
+        let focus = json!({"session_id": session, "block_id": pane}).to_string();
+        rex.call("session.focus_block", &focus).await?;
+        return rex.show_on_phones(&session).await;
+    }
+    let script = files_split_script(&anchor(&window, block), &dir);
+    if let Err(err) = rex.lua(&session, &script).await {
+        let msg = format!("{err:#}");
+        if is_unsupported_files_error(&msg) {
+            bail!("Update Rex to 1.1.0 or later to browse files in a pane");
+        }
+        return Err(err);
+    }
+    rex.show_on_phones(&session).await
+}
+
+fn files_split_script(anchor: &str, dir: &str) -> String {
+    let data = json!({
+        "anchor": anchor,
+        "ratio": FILES_RATIO,
+        "label": FILES_LABEL,
+        "flavor": FILES_FLAVOR,
+        "dir": dir,
+    });
+    format!(
+        r#"local d = rex.json.decode({})
+local _, err = rex.session.new_split{{ anchor_id = d.anchor, direction = "horizontal",
+  side = "after", ratio = d.ratio, focus = true,
+  layout = {{ block = {{ flavor = d.flavor, label = d.label,
+    options = {{ working_dir = d.dir }} }} }} }}
+rex.session.disown_block{{}}
+if err then error(err, 0) end
+return {{}}"#,
+        lua_str(&data.to_string())
+    )
+}
+
+fn is_unsupported_files_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    (lower.contains("flavor") || lower.contains("creator") || lower.contains(FILES_FLAVOR))
+        && (lower.contains("unknown")
+            || lower.contains("unsupported")
+            || lower.contains("not found")
+            || lower.contains("no creator"))
 }
 
 /// Opens the thread's first item whose id starts with `kind`, as `diff:` or `sim:`.
@@ -1074,5 +1180,18 @@ mod tests {
         assert_eq!(anchor(&window, "block:c"), "split:1");
         let single = json!({"layers": [{"kind": "tiled", "layout": {"block_id": "block:c"}}]});
         assert_eq!(anchor(&single, "block:x"), "block:c");
+    }
+
+    #[test]
+    fn files_split_script_uses_fs_browser_and_detects_older_rex() {
+        let script = files_split_script("split:1", "/Users/me/repo with spaces");
+        assert!(script.contains("com.superlogical.fs.browser"));
+        assert!(script.contains("working_dir = d.dir"));
+        assert!(script.contains("/Users/me/repo with spaces"));
+        assert!(is_unsupported_files_error(
+            "unknown flavor com.superlogical.fs.browser"
+        ));
+        assert!(is_unsupported_files_error("no creator for flavor"));
+        assert!(!is_unsupported_files_error("working_dir does not exist"));
     }
 }
