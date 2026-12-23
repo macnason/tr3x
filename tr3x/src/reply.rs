@@ -68,6 +68,13 @@ pub struct Fit {
     busy: bool,
 }
 
+/// Result of one [`Fit::due`] attempt: whether the split moved, and the pane's new session if
+/// Rex reported the block moved after `session.transfer_window`.
+pub struct FitDone {
+    ok: bool,
+    moved: Option<String>,
+}
+
 impl Fit {
     /// For the pane this runs in, inside Rex.
     pub async fn new() -> Option<Fit> {
@@ -94,8 +101,8 @@ impl Fit {
         self.at.filter(|_| !self.busy)
     }
 
-    /// The move to make now, if one is due. It comes back true when it took.
-    pub fn due(&mut self) -> Option<impl Future<Output = bool> + use<>> {
+    /// The move to make now, if one is due.
+    pub fn due(&mut self) -> Option<impl Future<Output = FitDone> + use<>> {
         if self.busy || self.at.is_none_or(|at| Instant::now() < at) {
             return None;
         }
@@ -106,12 +113,17 @@ impl Fit {
         self.asked = self.wants;
         self.busy = true;
         let (session, block, want) = (self.session.clone(), self.block.clone(), self.wants);
-        Some(async move { resize(session, block, want).await.is_some() })
+        Some(
+            async move { resize_or_rehome(&crate::rex::Rex::find(), &session, &block, want).await },
+        )
     }
 
-    pub fn finished(&mut self, ok: bool) {
+    pub fn finished(&mut self, done: FitDone) {
         self.busy = false;
-        if !ok {
+        if let Some(session) = done.moved {
+            self.session = session;
+        }
+        if !done.ok {
             self.asked = 0;
             self.at = Some(Instant::now() + RETRY);
         } else if self.wants != self.asked {
@@ -136,19 +148,47 @@ fn split_above(layout: &Value, block: &str) -> Option<(String, f64)> {
     split_above(&split["before"], block).or_else(|| split_above(&split["after"], block))
 }
 
+/// Resizes the split in `session`; on failure, asks Rex which session currently holds `block`
+/// (in case `session.transfer_window` moved the window) and retries there.
+async fn resize_or_rehome(
+    rex: &crate::rex::Rex,
+    session: &str,
+    block: &str,
+    want: usize,
+) -> FitDone {
+    if resize_with(rex, session, block, want).await.is_some() {
+        return FitDone {
+            ok: true,
+            moved: None,
+        };
+    }
+    if let Ok(now) = rex.session_of(block).await
+        && now != session
+    {
+        let ok = resize_with(rex, &now, block, want).await.is_some();
+        return FitDone {
+            ok,
+            moved: Some(now),
+        };
+    }
+    FitDone {
+        ok: false,
+        moved: None,
+    }
+}
+
 /// Moves the split so Reply has `want` rows, within `MOST` of the window. None when it
 /// couldn't.
-async fn resize(session: String, block: String, want: usize) -> Option<()> {
-    let rex = crate::rex::Rex::find();
+async fn resize_with(rex: &crate::rex::Rex, session: &str, block: &str, want: usize) -> Option<()> {
     // The conversation: the pane before Reply in its window's split, and the split as it is.
-    let view = rex.inspect(&session).await.ok()?;
+    let view = rex.inspect(session).await.ok()?;
     let (chat, ratio) = view["windows"]
         .as_array()?
         .iter()
         .flat_map(|w| w["layers"].as_array().into_iter().flatten())
-        .find_map(|l| split_above(&l["layout"], &block))?;
+        .find_map(|l| split_above(&l["layout"], block))?;
     let size = |b: String| {
-        let (rex, session) = (rex.clone(), session.clone());
+        let (rex, session) = (rex.clone(), session.to_string());
         async move {
             let out = tokio::process::Command::new(&rex.bin)
                 .args(crate::rex::NO_AUTOSTART)
@@ -166,7 +206,7 @@ async fn resize(session: String, block: String, want: usize) -> Option<()> {
             serde_json::from_slice::<Value>(&out.stdout).ok()
         }
     };
-    let (chat_size, reply_size) = (size(chat.clone()).await?, size(block.clone()).await?);
+    let (chat_size, reply_size) = (size(chat.clone()).await?, size(block.to_string()).await?);
     // Rows mean something only once a device sizes both panes; a pane no one owns reads 24.
     if chat_size["owner"].is_null() || chat_size["owner"] != reply_size["owner"] {
         return None;
@@ -190,4 +230,66 @@ async fn resize(session: String, block: String, want: usize) -> Option<()> {
         .await
         .ok()
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex::Rex;
+
+    #[tokio::test]
+    async fn fit_resolves_new_session_after_window_transfer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+case "$2" in
+  session)
+    # Only s-new exists; s-old was retired after transfer.
+    if [ "$4" = "s-new" ]; then
+      echo '{"windows":[{"layers":[{"layout":{"split":{"direction":"vertical","ratio":0.8,"before":{"block_id":"b1"},"after":{"block_id":"b2"}}}}]}]}'
+    else
+      echo "session_not_found" >&2
+      exit 1
+    fi
+    ;;
+  block)
+    echo '{"session_id":"s-new"}'
+    ;;
+  do)
+    case "$6" in
+      b1) echo '{"owner":"c1","rows":30}' ;;
+      b2) echo '{"owner":"c1","rows":10}' ;;
+    esac
+    ;;
+  api)
+    echo '{}'
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rex = Rex { bin };
+        let mut fit = Fit {
+            session: "s-old".into(),
+            block: "b2".into(),
+            asked: 5,
+            wants: 5,
+            at: None,
+            busy: true,
+        };
+        let done = resize_or_rehome(&rex, &fit.session, &fit.block, 5).await;
+        assert!(done.ok);
+        assert_eq!(done.moved.as_deref(), Some("s-new"));
+        fit.finished(done);
+        assert_eq!(fit.session, "s-new");
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("block inspect b2 --json"));
+        assert!(calls.contains("\"session_id\":\"s-new\""));
+    }
 }

@@ -21,16 +21,18 @@ const BUNDLED: [&str; 2] = [
 #[cfg(not(target_os = "macos"))]
 const BUNDLED: [&str; 1] = ["/usr/bin/rex"];
 
-/// The Rex session and block this pane runs in, or `None` outside Rex. Newer Rex sets only
-/// `REX_BLOCK` in a pane, since a tab can move between sessions, so the session comes from
-/// `REX_SESSION` where Rex still sets it, else from Rex, asked which session holds the block.
+/// The Rex session and block this pane runs in, or `None` outside Rex. A tab can move between
+/// sessions (`session.transfer_window`), so we ask Rex which session holds `REX_BLOCK` first
+/// and fall back to `REX_SESSION` only when Rex cannot answer.
 pub async fn here() -> Option<(String, String)> {
     let block = std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty())?;
-    if let Some(session) = std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()) {
+    // Quietly: the panes that ask draw over the whole screen.
+    if let Ok(session) = Rex::find().session_of(&block).await {
         return Some((session, block));
     }
-    // Quietly: the panes that ask draw over the whole screen.
-    let session = Rex::find().session_of(&block).await.ok()?;
+    let session = std::env::var("REX_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())?;
     Some((session, block))
 }
 
@@ -168,6 +170,23 @@ impl Rex {
         )
         .await
         .map(drop)
+    }
+
+    /// Moves `window`, with its running blocks and scrollback intact, from `from_session` to
+    /// `to_session`.
+    pub async fn transfer_window(
+        &self,
+        from_session: &str,
+        window: &str,
+        to_session: &str,
+    ) -> Result<()> {
+        let args = serde_json::json!({
+            "session_id": from_session,
+            "window_id": window,
+            "to_session_id": to_session,
+        })
+        .to_string();
+        self.call("session.transfer_window", &args).await.map(drop)
     }
 
     /// Calls one of the server's API methods with `args`, a JSON object.
