@@ -492,6 +492,7 @@ pub fn start_again(resumed: bool, app: Option<&KeptApp>) {
     } else {
         command.env_remove(APP);
     }
+    crate::resume::restore_token(&mut command);
     let _ = command.exec();
 }
 

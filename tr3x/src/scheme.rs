@@ -32,8 +32,19 @@ static CLIPBOARD: Mutex<Option<mpsc::UnboundedSender<String>>> = Mutex::new(None
 static FILTER: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
 /// The terminal's background colour, once it has said.
 static BACKGROUND: Mutex<Option<[u8; 3]>> = Mutex::new(None);
+/// Notifies panes whenever the terminal answers OSC 11 with a new background colour.
+fn background_tx() -> &'static watch::Sender<Option<[u8; 3]>> {
+    static TX: std::sync::OnceLock<watch::Sender<Option<[u8; 3]>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| watch::channel(None).0)
+}
 /// Whether this process has the kitty keyboard protocol on.
 static KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Changes to the terminal's OSC 11 background colour, so panes redraw Reply's fill as soon as
+/// Rex answers on startup or after a light/dark switch.
+pub fn background_changes() -> watch::Receiver<Option<[u8; 3]>> {
+    background_tx().subscribe()
+}
 
 /// Starts listening for the terminal's scheme. Call before crossterm reads any input. Returns
 /// what changes: `Some(true)` for dark, once a report comes.
@@ -55,8 +66,8 @@ pub fn ask_background() {
     }
 }
 
-/// The screen's background colour: the terminal's, once it has said, else that of the Rex
-/// theme the app on this Mac uses for a light or dark screen. Rex doesn't answer OSC 11.
+/// The screen's background colour: the terminal's OSC 11 report (which Rex 1.1.0+ answers),
+/// else that of the Rex theme the app on this Mac uses for a light or dark screen.
 pub fn background() -> Option<[u8; 3]> {
     if let Some(rgb) = *BACKGROUND.lock().unwrap() {
         return Some(rgb);
@@ -362,6 +373,11 @@ fn pass(real: RawFd, master: RawFd) {
         let (keep, scheme, packets) = strip.feed(&buf[..n as usize]);
         if let Some(rgb) = strip.background.take() {
             *BACKGROUND.lock().unwrap() = Some(rgb);
+            background_tx().send_if_modified(|now| {
+                let changed = *now != Some(rgb);
+                *now = Some(rgb);
+                changed
+            });
         }
         if let Some(tx) = CLIPBOARD.lock().unwrap().as_ref() {
             for packet in packets {

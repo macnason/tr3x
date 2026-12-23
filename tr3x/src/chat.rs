@@ -1685,14 +1685,16 @@ impl Pane {
     }
 
     /// Follows the thread's folder: T3 moves a thread into its worktree once the worktree is
-    /// made, after the pane started in the project's folder.
-    fn set_folder(&mut self, shell: &ShellState, thread: Option<&Value>, local: bool) {
+    /// made, after the pane started in the project's folder. Returns whether it moved.
+    fn set_folder(&mut self, shell: &ShellState, thread: Option<&Value>, local: bool) -> bool {
         let Some(dir) = thread.and_then(|t| thread_folder(shell, t)) else {
-            return;
+            return false;
         };
         if local && dir != self.folder && report_folder(dir) {
             self.folder = dir.to_string();
+            return true;
         }
+        false
     }
 
     fn set_title(&mut self, title: Option<&str>, project: Option<&str>) {
@@ -1763,11 +1765,29 @@ pub async fn run(thread: String, passive: bool, role: Role) -> Result<()> {
     if clipboard.is_some() {
         out(paste::ON);
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    let cwd = std::env::current_dir().ok();
+    if let Some(cwd) = &cwd {
         report_folder(&cwd.to_string_lossy());
     }
+    let resume = {
+        let exe = crate::icons::real_exe().to_string_lossy().into_owned();
+        let key = format!("{}/{}", client.id(), thread_id);
+        let cmd = if role == Role::Reply {
+            "compose"
+        } else {
+            "chat"
+        };
+        let mut args = vec![cmd, key.as_str()];
+        if passive {
+            args.push("--passive");
+        }
+        crate::resume::Resume::start(crate::rex::pane_argv(&exe, &args), cwd.as_deref())
+    };
     let keys = crate::scheme::keys();
-    let result = event_loop(passive, role, &client, &thread_id, scheme, clipboard).await;
+    let result = event_loop(
+        passive, role, &client, &thread_id, scheme, clipboard, resume,
+    )
+    .await;
     drop(keys);
     out(&format!(
         "{}{}\x1b[r\x1b[?2004l\x1b[?1004l\x1b[?25h{}",
@@ -1877,7 +1897,9 @@ async fn event_loop(
     thread_id: &str,
     mut scheme: tokio::sync::watch::Receiver<Option<bool>>,
     mut clipboard: Option<mpsc::UnboundedReceiver<String>>,
+    mut resume: crate::resume::Resume,
 ) -> Result<()> {
+    let mut bg = crate::scheme::background_changes();
     // Sync sends the pane its thread's row of the shell and says when its window is on screen.
     // A pane follows the shell from T3 itself only while it can't join sync.
     let key = format!("{}/{}", client.id(), thread_id);
@@ -2031,7 +2053,9 @@ async fn event_loop(
             } => if let Some(WatchEvent::Item(item)) = event {
                 shell.apply(&item);
                 composer.slash.set_projects(&shell.projects);
-                pane.set_folder(&shell, t3client::inbox::find_thread(&shell, thread_id), here);
+                if pane.set_folder(&shell, t3client::inbox::find_thread(&shell, thread_id), here) {
+                    resume.set_cwd(std::path::Path::new(&pane.folder));
+                }
                 if role != Role::Reply {
                     let thread = t3client::inbox::find_thread(&shell, thread_id);
                     pane.set_status(
@@ -2139,6 +2163,12 @@ async fn event_loop(
                 }
                 composer.reload_logos();
             }
+            // The terminal answered OSC 11 with its background colour: redraw Reply's fill.
+            Ok(()) = bg.changed() => {
+                if role != Role::Conversation {
+                    reply = true;
+                }
+            }
             Some(result) = file_rx.recv() => {
                 let mut changed = pane.files.finish(result, t3::now_ms());
                 while let Ok(result) = file_rx.try_recv() {
@@ -2177,7 +2207,9 @@ async fn event_loop(
             } => match note {
                 Some(Note::Shell(slice)) => {
                     composer.slash.set_projects(&slice.projects);
-                    pane.set_folder(&slice, t3client::inbox::find_thread(&slice, thread_id), here);
+                    if pane.set_folder(&slice, t3client::inbox::find_thread(&slice, thread_id), here) {
+                        resume.set_cwd(std::path::Path::new(&pane.folder));
+                    }
                     waits_on_you = needs_you(t3client::inbox::find_thread(&slice, thread_id));
                     if dozing && waits_on_you {
                         wake(&mut dozing, &mut thread_events, &mut composer, client, thread_id);
