@@ -94,9 +94,11 @@ machine it's paired with, and draws what T3 says into one Rex session.
   alternate screen. That pane moves the split above it (`session.resize_pane`) to fit what it
   shows, once a device has sized both panes, within half the window.
 - The input sits on a fill: the screen's background a step lighter, or darker on a light
-  screen. Rex doesn't answer OSC 11, so the background is that of the Rex theme the app on this
-  Mac uses for the screen's scheme (`Workspace.darkThemeID`, `lightThemeID`, in the themes Rex
-  ships). A theme of your own has none, and the input sits between two rules instead. The conversation prints in a scroll region (DECSTBM)
+  screen. Each pane asks the terminal with OSC 11 (which Rex 1.1.0+ answers, including for
+  custom themes and on Linux), redrawing Reply when the reply arrives; on older Rex versions
+  it falls back to the Rex theme the app on this Mac uses (`Workspace.darkThemeID`,
+  `lightThemeID`, in the themes Rex ships), or two rules for a custom theme. The conversation
+  prints in a scroll region (DECSTBM)
   over Reply's rows: what scrolls off its top goes into Rex's scrollback, and Reply stays at
   the bottom. Reply growing pushes the conversation up into the scrollback; shrinking under a
   conversation that filled its rows prints the thread again, so no gap is left.
@@ -106,6 +108,11 @@ machine it's paired with, and draws what T3 says into one Rex session.
   output, as in Codex and Claude Code. A turn of the wheel turns it off for a moment and a
   half, or until the next key or request. Tab and `/model` open the model picker, and
   Backspace takes a picture off.
+- Thread panes also report their resume command to Rex with the Program Resume Protocol
+  (OSC 7577, `resume.rs`) whenever Rex provides `OSC7577_TOKEN`, updating `cwd` when the pane
+  moves into a worktree (and stripping the token from the environment so child processes
+  cannot inherit it). After a Rex server restart, Rex resumes the pane directly instead of
+  leaving a bare shell for sync to detect and restart.
 - The pane subscribes to the thread once, and joins sync on `panes.sock` in the state
   directory (`panes.rs`) rather than following the shell itself. Sync sends it its thread's
   slice of the shell (the thread, the threads above it and its project) only when that slice

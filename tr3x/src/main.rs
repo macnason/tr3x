@@ -31,6 +31,7 @@ mod prompt;
 mod quick;
 mod render;
 mod reply;
+mod resume;
 mod rex;
 mod scheme;
 mod slash;
@@ -500,6 +501,7 @@ fn main() {
     // A pane starts again once the binary it runs is replaced; this is the one it started on.
     icons::note_binary();
     icons::note_resumed();
+    resume::note_token();
     for pair in &cli.set_env {
         if let Some((key, value)) = pair.split_once('=')
             && rex::PANE_ENV.contains(&key)

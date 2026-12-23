@@ -1991,6 +1991,7 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
     if let Some(app) = kept {
         command.env(icons::APP, app.encode());
     }
+    crate::resume::restore_token(&mut command);
     let error = command.exec();
     Err(error.into())
 }
