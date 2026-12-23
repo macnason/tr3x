@@ -1,13 +1,15 @@
 //! A dev server an agent starts on another machine says `http://localhost:5173`, which on this
-//! Mac is nothing. So while a thread on a machine tr3x reaches over SSH is open, each localhost
-//! port its latest run names in a reply is forwarded to the same port here (`ssh -L`), to
-//! whichever of `127.0.0.1` and `::1` answers there, once it answers as a web server. The link
-//! then opens as written on this Mac, and Rex's own ⌘-click forwarding carries it on to a
-//! laptop or phone looking at the session. A port already taken here is left alone, and so are
-//! the ports databases and Docker listen on. The forwards close with the pane.
+//! Mac is nothing. So while a thread on a machine tr3x reaches over SSH or a Rex host is open,
+//! each localhost port its latest run names in a reply is forwarded to the same port here
+//! (`ssh -L` or `rex -S <host> forward new -L`), to whichever of `127.0.0.1` and `::1` answers
+//! there, once it answers as a web server. The link then opens as written on this Mac, and
+//! Rex's own ⌘-click forwarding carries it on to a laptop or phone looking at the session. A
+//! port already taken here is left alone, and so are the ports databases and Docker listen on.
+//! The forwards close with the pane.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,10 +36,52 @@ struct Hold {
     gave_up: Arc<AtomicBool>,
 }
 
+/// How this machine reaches the remote thread's host to forward a localhost port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Transport {
+    Ssh(String),
+    Rex { bin: PathBuf, host: String },
+}
+
+impl Transport {
+    /// Command and arguments executed under [`WATCH`] to forward `127.0.0.1:<port>` to
+    /// `<target>:<port>` on the remote host.
+    fn argv(&self, port: u16, target: &str) -> Vec<String> {
+        let spec = format!("127.0.0.1:{port}:{target}:{port}");
+        match self {
+            Transport::Ssh(host) => vec![
+                "ssh".into(),
+                "-N".into(),
+                "-o".into(),
+                "BatchMode=yes".into(),
+                "-o".into(),
+                "ExitOnForwardFailure=yes".into(),
+                "-o".into(),
+                "ServerAliveInterval=30".into(),
+                "-o".into(),
+                "ConnectTimeout=8".into(),
+                "-L".into(),
+                spec,
+                "--".into(),
+                host.clone(),
+            ],
+            Transport::Rex { bin, host } => vec![
+                bin.to_string_lossy().into_owned(),
+                "--autostart=false".into(),
+                format!("--server={host}"),
+                "forward".into(),
+                "new".into(),
+                "-L".into(),
+                spec,
+            ],
+        }
+    }
+}
+
 pub struct Forwards {
-    /// The SSH host the thread's machine answers on. None for this machine and machines
-    /// reached another way, which get no forwards.
-    ssh: Option<String>,
+    /// How the thread's machine is reached for port forwarding. None for this machine and
+    /// machines paired only by a link, which get no forwards.
+    via: Option<Transport>,
     held: HashMap<u16, Hold>,
 }
 
@@ -57,20 +101,32 @@ impl Forwards {
 
     pub fn of(env: &Env) -> Forwards {
         let machine = env.machine();
-        let ssh = (machine.via == Via::Ssh)
-            .then(|| machine.ssh.clone())
-            .flatten()
-            .filter(|h| !h.is_empty());
+        let via = match machine.via {
+            Via::Ssh => machine
+                .ssh
+                .clone()
+                .filter(|h| !h.is_empty())
+                .map(Transport::Ssh),
+            Via::Rex => machine
+                .rex
+                .clone()
+                .filter(|h| !h.is_empty())
+                .map(|host| Transport::Rex {
+                    bin: crate::rex::Rex::find().bin,
+                    host,
+                }),
+            _ => None,
+        };
         Forwards {
-            ssh,
+            via,
             held: HashMap::new(),
         }
     }
 
-    /// Forwards the ports the thread's latest run names that aren't yet. One whose `ssh` ended,
-    /// such as when the connection dropped, is tried again; one it gave up on isn't.
+    /// Forwards the ports the thread's latest run names that aren't yet. One whose forward
+    /// ended, such as when the connection dropped, is tried again; one it gave up on isn't.
     pub fn follow(&mut self, state: &ThreadState) {
-        let Some(host) = self.ssh.clone() else {
+        let Some(via) = self.via.clone() else {
             return;
         };
         for port in ports_in_latest_run(state) {
@@ -80,7 +136,7 @@ impl Forwards {
             };
             if again {
                 let gave_up = Arc::new(AtomicBool::new(false));
-                let task = tokio::spawn(hold(host.clone(), port, gave_up.clone()));
+                let task = tokio::spawn(hold(via.clone(), port, gave_up.clone()));
                 self.held.insert(port, Hold { task, gave_up });
             }
         }
@@ -93,46 +149,52 @@ const TARGETS: [&str; 2] = ["127.0.0.1", "[::1]"];
 const TRIES: u32 = 12;
 const RETRY: Duration = Duration::from_secs(10);
 
-/// `ssh "$@"`, which also ends when tr3x does, however it ends: the shell holds tr3x's pipe
-/// and stops `ssh` once the pipe closes. A background job's stdin is `/dev/null`, so the pipe
-/// goes to it as fd 3.
-const WATCH: &str =
-    "exec 3<&0; ssh \"$@\" </dev/null & p=$!; (read _ <&3; kill $p 2>/dev/null) & wait $p";
+/// Runs `"$@"`, and stops it when tr3x's pipe closes, however tr3x ends: sends SIGTERM first
+/// so `rex forward new` removes its remote tunnel block and `ssh` closes cleanly, then
+/// escalates to SIGKILL directly on `$p` after ~1.5 s if the child ignores or hangs on SIGTERM.
+/// A background job's stdin is `/dev/null`, so the pipe goes to the watcher as fd 3.
+const WATCH: &str = "exec 3<&0; \"$@\" </dev/null & p=$!; \
+    (read _ <&3; kill -TERM $p 2>/dev/null; i=0; \
+     while [ $i -lt 15 ] && kill -0 $p 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; \
+     kill -KILL $p 2>/dev/null) & wait $p";
 
-/// Holds `127.0.0.1:PORT` here on the other machine's `PORT`, for as long as `ssh` runs, while
-/// the port is free here. Each try forwards to one address there and checks that it answers.
-async fn hold(host: String, port: u16, gave_up: Arc<AtomicBool>) {
+/// Holds `127.0.0.1:PORT` here on the other machine's `PORT`, for as long as the forward runs,
+/// while the port is free here. Each try forwards to one address there and checks that it
+/// answers.
+async fn hold(via: Transport, port: u16, gave_up: Arc<AtomicBool>) {
     for _ in 0..TRIES {
         for target in TARGETS {
             if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
                 gave_up.store(true, Ordering::Relaxed);
                 return;
             }
-            let Ok(mut ssh) = Command::new("/bin/sh")
-                .args(["-c", WATCH, "sh", "-N"])
-                .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"])
-                .args(["-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=8"])
-                .arg("-L")
-                .arg(format!("127.0.0.1:{port}:{target}:{port}"))
-                .args(["--", &host])
+            // No `kill_on_drop`: killing `/bin/sh` before it forks the watcher would leave `$p`
+            // orphaned. Dropping `pipe` delivers EOF so the watcher terminates `$p` cleanly.
+            let Ok(mut child) = Command::new("/bin/sh")
+                .args(["-c", WATCH, "sh"])
+                .args(via.argv(port, target))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .kill_on_drop(true)
                 .spawn()
             else {
                 gave_up.store(true, Ordering::Relaxed);
                 return;
             };
-            // `wait` closes the child's stdin, which is the pipe that keeps `ssh` going.
-            let pipe = ssh.stdin.take();
-            if answers(&mut ssh, port).await {
-                let _ = ssh.wait().await;
+            // `wait` closes the child's stdin, which is the pipe that keeps the forward going.
+            let pipe = child.stdin.take();
+            if answers(&mut child, port).await {
+                let _ = child.wait().await;
                 return;
             }
-            // Closing the pipe stops `ssh`, which lets the port go a moment later.
+            // Closing the pipe triggers the watcher's SIGTERM -> SIGKILL escalation on `$p`.
             drop(pipe);
-            let _ = ssh.kill().await;
+            if tokio::time::timeout(Duration::from_millis(2500), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
             for _ in 0..20 {
                 if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
                     break;
@@ -277,7 +339,7 @@ mod tests {
         let host = std::env::var("TR3X_FORWARD_HOST").unwrap();
         let port: u16 = std::env::var("TR3X_FORWARD_PORT").unwrap().parse().unwrap();
         let gave_up = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(hold(host, port, gave_up.clone()));
+        let task = tokio::spawn(hold(Transport::Ssh(host), port, gave_up.clone()));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(
             !task.is_finished(),
@@ -296,5 +358,218 @@ mod tests {
             TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
             "freed"
         );
+    }
+
+    #[test]
+    fn builds_ssh_and_rex_forward_arguments() {
+        let ssh = Transport::Ssh("devbox".into()).argv(5173, "127.0.0.1");
+        assert_eq!(ssh[0], "ssh");
+        assert!(
+            ssh.windows(2)
+                .any(|w| w == ["-L", "127.0.0.1:5173:127.0.0.1:5173"])
+        );
+        assert_eq!(&ssh[ssh.len() - 2..], ["--", "devbox"]);
+
+        let rex = Transport::Rex {
+            bin: PathBuf::from("/opt/rex"),
+            host: "studio".into(),
+        }
+        .argv(3000, "[::1]");
+        assert_eq!(
+            rex,
+            [
+                "/opt/rex",
+                "--autostart=false",
+                "--server=studio",
+                "forward",
+                "new",
+                "-L",
+                "127.0.0.1:3000:[::1]:3000",
+            ]
+        );
+    }
+
+    #[test]
+    fn selects_transport_from_machine_pairing_method() {
+        use t3client::store::{Machine, Store};
+        let make = |via, ssh: Option<&str>, rex: Option<&str>| {
+            let m = Machine {
+                id: "m1".into(),
+                label: "m1".into(),
+                alias: None,
+                origins: vec![],
+                ssh: ssh.map(str::to_string),
+                rex: rex.map(str::to_string),
+                via,
+                version: String::new(),
+            };
+            Env::new(Store::new(std::env::temp_dir()), m)
+        };
+        assert_eq!(
+            Forwards::of(&make(Via::Ssh, Some("box"), None)).via,
+            Some(Transport::Ssh("box".into()))
+        );
+        assert!(matches!(
+            Forwards::of(&make(Via::Rex, None, Some("studio"))).via,
+            Some(Transport::Rex { ref host, .. }) if host == "studio"
+        ));
+        assert_eq!(Forwards::of(&make(Via::Rex, None, Some(""))).via, None);
+        assert_eq!(Forwards::of(&make(Via::Local, None, None)).via, None);
+        assert_eq!(Forwards::of(&make(Via::Link, None, None)).via, None);
+    }
+
+    #[tokio::test]
+    async fn rex_forward_holds_while_http_answers_and_stops_cleanly_on_abort() {
+        use std::os::unix::fs::PermissionsExt;
+        // Reserve an ephemeral port, then drop the listener so our fake `rex forward new` can bind it.
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        let marker = dir.path().join("sigterm");
+        // Fake `rex forward new` that answers one HTTP HEAD and records SIGTERM on shutdown.
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" > "$d/args"
+exec python3 -u -c '
+import signal, socket, sys, pathlib
+marker = pathlib.Path("{marker}")
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", {port}))
+srv.listen(4)
+srv.settimeout(0.2)
+def on_term(signum, frame):
+    marker.write_text("stopped")
+    srv.close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.recv(256)
+        conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+        conn.close()
+    except TimeoutError:
+        pass
+'
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(hold(
+            Transport::Rex {
+                bin,
+                host: "studio".into(),
+            },
+            port,
+            gave_up.clone(),
+        ));
+        // Wait until the fake forward has bound and passed the HTTP probe.
+        let args_file = dir.path().join("args");
+        for _ in 0..120 {
+            if args_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(args_file.is_file());
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert!(recorded.contains("--server=studio forward new -L"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!task.is_finished());
+        assert!(!gave_up.load(Ordering::Relaxed));
+
+        // Aborting the task closes the watcher pipe -> SIGTERM to fake `rex forward new`.
+        task.abort();
+        let _ = task.await;
+        for _ in 0..120 {
+            if marker.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(marker.is_file(), "expected SIGTERM cleanup on abort");
+    }
+
+    #[tokio::test]
+    async fn watcher_escalates_to_sigkill_for_term_resistant_forward() {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rex");
+        let ready = dir.path().join("ready");
+        // Fake `rex forward new` that ignores SIGTERM and holds the listening socket.
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+exec python3 -u -c '
+import signal, socket, pathlib
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", {port}))
+srv.listen(4)
+srv.settimeout(0.2)
+pathlib.Path("{ready}").write_text("up")
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.recv(256)
+        conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+        conn.close()
+    except TimeoutError:
+        pass
+'
+"#,
+                ready = ready.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(hold(
+            Transport::Rex {
+                bin,
+                host: "studio".into(),
+            },
+            port,
+            gave_up.clone(),
+        ));
+        for _ in 0..120 {
+            if ready.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready.is_file());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Abort the task; the watcher must escalate from SIGTERM to SIGKILL and free the port.
+        task.abort();
+        let _ = task.await;
+        let mut freed = false;
+        for _ in 0..100 {
+            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(freed, "TERM-resistant forward was not killed by watcher");
     }
 }

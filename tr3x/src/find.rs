@@ -270,22 +270,6 @@ pub async fn go_to(key: &str, client: Option<&str>) -> Result<()> {
     }
 }
 
-/// Whether `client` is an app on this Mac, so opening T3 Code here opens it in front of them.
-async fn is_here(client: Option<&str>) -> bool {
-    let Some(client) = client else {
-        return crate::link::only_here().await;
-    };
-    let Ok(list) = Rex::find().call("client.list", "{}").await else {
-        return false;
-    };
-    list["clients"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["client_id"] == client)
-        .is_some_and(|c| c["principal"]["transport"] == "unix")
-}
-
 /// The most a Rex prompt lists.
 const PROMPT_ITEMS: usize = 2000;
 
@@ -672,16 +656,43 @@ pub async fn run(client: Option<String>) -> Result<()> {
             if in_t3 {
                 note = Some(("Opening in T3…".into(), false));
                 tokio::spawn(async move {
-                    let outcome = if is_here(client.as_deref()).await {
-                        match crate::install::open_in_t3(&id).await {
+                    let rex = Rex::find();
+                    let caller = match client {
+                        Some(c) => {
+                            let local = rex.client_is_local(&c).await.unwrap_or(false);
+                            Some((c, local))
+                        }
+                        None => match std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()) {
+                            Some(block) => rex.owner(&block).await.ok().flatten(),
+                            None => None,
+                        },
+                    };
+                    let outcome = match caller {
+                        Some((_, true)) => match crate::install::open_in_t3(&id, None).await {
                             Ok(()) => Outcome::Close,
                             Err(e) => Outcome::Failed(format!("{e:#}")),
+                        },
+                        Some((client_id, false)) => {
+                            let config = env.server_config().await.ok();
+                            let thread_id = thread["id"].as_str().unwrap_or_default();
+                            let url = crate::link::thread(config.as_ref(), env.id(), thread_id);
+                            match rex.open_url(Some(&client_id), &url).await {
+                                Ok(()) => Outcome::Close,
+                                Err(_) => Outcome::Link(url),
+                            }
                         }
-                    } else {
-                        // Opening here would open it on the wrong screen: a link that device opens.
-                        let config = env.server_config().await.ok();
-                        let thread_id = thread["id"].as_str().unwrap_or_default();
-                        Outcome::Link(crate::link::thread(config.as_ref(), env.id(), thread_id))
+                        None if crate::link::only_here().await => {
+                            match crate::install::open_in_t3(&id, None).await {
+                                Ok(()) => Outcome::Close,
+                                Err(e) => Outcome::Failed(format!("{e:#}")),
+                            }
+                        }
+                        None => {
+                            let config = env.server_config().await.ok();
+                            let thread_id = thread["id"].as_str().unwrap_or_default();
+                            let url = crate::link::thread(config.as_ref(), env.id(), thread_id);
+                            Outcome::Link(url)
+                        }
                     };
                     let _ = done_tx.send(outcome);
                 });
