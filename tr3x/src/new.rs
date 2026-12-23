@@ -15,6 +15,8 @@
 //! The pane labels itself `t3:<env8>/<thread>` before it launches, with the id the launch will use, so
 //! sync takes the window as the thread's as soon as T3 reports the thread.
 
+mod balance;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,7 +61,7 @@ enum Loaded {
     Icons(HashMap<String, Icon>),
     Logos(HashMap<String, Icon>),
     Branches(String, Vec<Value>, bool),
-    Launched(Result<String, String>),
+    Launched(Result<(String, Option<String>), String>),
     /// A folder T3 took as a project, or why it didn't.
     Added(Result<Value, String>),
     /// The machines on the tailnet that run T3 and aren't paired.
@@ -77,6 +79,7 @@ enum Loaded {
 
 struct NewThread {
     client: Arc<Env>,
+    automatic: bool,
     /// Which machine pick is current, counting from 0. A load that comes back under an older
     /// number lost to a later pick and is dropped.
     selection: u64,
@@ -102,6 +105,7 @@ struct NewThread {
     /// The project's branches, by project id, and whether its folder is a git repository.
     branches: HashMap<String, (Vec<Value>, bool)>,
     base: Option<String>,
+    explicit_base: bool,
     icons: HashMap<String, Icon>,
     logos: HashMap<String, Icon>,
     editor: Editor,
@@ -156,6 +160,8 @@ fn worktrees<'a>(refs: &'a [Value], root: Option<&str>) -> Vec<(&'a str, &'a str
     }
     out
 }
+
+const AUTO: &str = "\u{0}auto";
 
 /// The project menu's item that adds a folder instead.
 const ADD_FOLDER: &str = "\u{0}add-folder";
@@ -383,8 +389,18 @@ impl NewThread {
         out
     }
 
+    fn can_balance(&self) -> bool {
+        self.machines.len() > 1
+            && self.project_value().and_then(balance::key).is_some()
+            && !matches!(self.mode, Mode::Existing(_))
+            && self.images.is_empty()
+    }
+
     fn chip(&self, field: Field) -> Chip {
         let (icon, label) = match field {
+            Field::Machine if self.automatic && self.can_balance() => {
+                (Some(Icon::Text("▣".into(), 8)), "Auto".into())
+            }
             Field::Machine => (
                 Some(Icon::Text("▣".into(), 8)),
                 self.pending
@@ -442,19 +458,24 @@ impl NewThread {
                         }
                         item
                     })
+                    .chain(self.can_balance().then(|| Item::new(AUTO, "Auto")))
                     .chain(self.candidates.iter().map(|c| {
                         let mut item = Item::new(format!("{PAIR}{}", c.id), &c.label);
                         item.detail = "Pair…".into();
                         item
                     }))
                     .collect(),
-                Some(
-                    self.pending
-                        .as_ref()
-                        .unwrap_or(&self.client)
-                        .id()
-                        .to_string(),
-                ),
+                if self.automatic && self.can_balance() {
+                    Some(AUTO.into())
+                } else {
+                    Some(
+                        self.pending
+                            .as_ref()
+                            .unwrap_or(&self.client)
+                            .id()
+                            .to_string(),
+                    )
+                },
             ),
             Field::Project => (
                 self.projects
@@ -529,7 +550,15 @@ impl NewThread {
         match field {
             Field::Machine => match id.strip_prefix(PAIR) {
                 Some(candidate) => self.pair(candidate.to_string()),
-                None => self.switch(&id),
+                None if id == AUTO => {
+                    let current = self.client.clone();
+                    self.select(current.id());
+                    self.automatic = true;
+                }
+                None => {
+                    self.automatic = false;
+                    self.switch(&id);
+                }
             },
             Field::Project if id == ADD_FOLDER => self.folder = Some(Folder::new("~/")),
             Field::Project => self.set_project(id),
@@ -548,7 +577,10 @@ impl NewThread {
                     None => Mode::Local,
                 }
             }
-            Field::Branch => self.base = Some(id),
+            Field::Branch => {
+                self.base = Some(id);
+                self.explicit_base = true;
+            }
         }
     }
 
@@ -566,6 +598,7 @@ impl NewThread {
         });
         NewThread {
             client,
+            automatic: false,
             selection: 0,
             pending: None,
             machines,
@@ -581,6 +614,7 @@ impl NewThread {
             reported: String::new(),
             branches: HashMap::new(),
             base: None,
+            explicit_base: false,
             icons: HashMap::new(),
             logos: HashMap::new(),
             editor: Editor::default(),
@@ -763,6 +797,7 @@ return {{}}"#,
             };
         }
         self.base = None;
+        self.explicit_base = false;
         self.pick_base();
         self.load_branches();
     }
@@ -775,13 +810,7 @@ return {{}}"#,
         let Some((refs, _)) = self.branches.get(&self.project) else {
             return;
         };
-        self.base = refs
-            .iter()
-            .find(|r| r["isDefault"] == true)
-            .or_else(|| refs.iter().find(|r| r["current"] == true))
-            .or(refs.first())
-            .and_then(|r| r["name"].as_str())
-            .map(str::to_string);
+        self.base = balance::base_ref(refs, None);
     }
 
     fn load_branches(&self) {
@@ -1316,27 +1345,20 @@ return {{}}"#,
             self.folder.get_or_insert_with(|| Folder::new("~/"));
             return;
         }
-        let plan =
-            match models::plan_new_thread(&self.config, &self.project, &self.settings.choice()) {
-                Ok((plan, _)) => plan,
-                Err(e) => {
-                    self.note = Some((format!("{e:#}"), true));
-                    return;
-                }
-            };
+        let machines = (self.automatic && self.can_balance()).then(|| self.machines.clone());
         let workspace = match &self.mode {
             _ if !self.is_repo() => Workspace::Root,
             Mode::Local => Workspace::Root,
-            Mode::New => match &self.base {
-                Some(base) => Workspace::Worktree {
-                    base_ref: base.clone(),
-                    branch: None,
-                    start_from_origin: false,
-                },
-                None => {
-                    self.note = Some(("Choose a branch to start the worktree from".into(), true));
-                    return;
-                }
+            Mode::New if self.base.is_none() && machines.is_none() => {
+                self.note = Some(("Choose a branch to start the worktree from".into(), true));
+                return;
+            }
+            // Auto resolves the default on each candidate, even if the displayed
+            // machine hasn't returned its branches.
+            Mode::New => Workspace::Worktree {
+                base_ref: self.base.clone().unwrap_or_default(),
+                branch: None,
+                start_from_origin: false,
             },
             Mode::Existing(path) => Workspace::Existing {
                 branch: self
@@ -1347,23 +1369,75 @@ return {{}}"#,
                 path: path.clone(),
             },
         };
-        let request = match LaunchRequest::new(
-            &self.client,
-            &self.project,
-            &prompt,
-            None,
-            &plan,
-            workspace,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                self.note = Some((format!("{e:#}"), true));
-                return;
-            }
+        let Some(project) = self.project_value().cloned() else {
+            return;
         };
+        let explicit_base = self.explicit_base;
+        let settings = self.settings.clone();
+        let mut cwd = self.start_folder().map(str::to_string);
         self.launching = true;
         let (client, tx) = (self.client.clone(), self.tx.clone());
+        let driver = settings
+            .provider(&self.config)
+            .map(|p| p["driver"].clone())
+            .unwrap_or_default();
+        let plan = models::plan_new_thread(&self.config, &self.project, &settings.choice());
         tokio::spawn(async move {
+            let target = if let Some(machines) = machines {
+                let weights = &crate::width::client_settings()["loadBalancingWeights"];
+                let Some(target) = balance::pick(
+                    machines,
+                    client.id(),
+                    &project,
+                    &settings,
+                    &driver,
+                    weights,
+                    (&workspace, explicit_base),
+                )
+                .await
+                else {
+                    let _ = tx.send(Loaded::Launched(Err(
+                        "No available machine for this project and model. Pick a machine.".into(),
+                    )));
+                    return;
+                };
+                cwd = target.project["workspaceRoot"]
+                    .as_str()
+                    .filter(|_| target.env.is_local())
+                    .map(str::to_owned);
+                target
+            } else {
+                let (plan, _) = match plan {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        let _ = tx.send(Loaded::Launched(Err(format!("{e:#}"))));
+                        return;
+                    }
+                };
+                balance::Target {
+                    env: client,
+                    plan,
+                    project,
+                    workspace,
+                }
+            };
+            let client = target.env;
+            let project = target.project["id"].as_str().unwrap_or_default();
+            let request = LaunchRequest::new(
+                &client,
+                project,
+                &prompt,
+                None,
+                &target.plan,
+                target.workspace,
+            );
+            let request = match request {
+                Ok(request) => request,
+                Err(e) => {
+                    let _ = tx.send(Loaded::Launched(Err(format!("{e:#}"))));
+                    return;
+                }
+            };
             let thread = ThreadRef::new(client.id(), request.thread_id());
             // Named first, so sync finds this window when T3 reports the thread.
             let _ = set_label(&crate::sync::tag(&thread)).await;
@@ -1379,7 +1453,10 @@ return {{}}"#,
                 }
             };
             let result = match client.launch_thread(&request).await {
-                Ok(receipt) => Ok(ThreadRef::new(client.id(), receipt.thread_id).to_string()),
+                Ok(receipt) => Ok((
+                    ThreadRef::new(client.id(), receipt.thread_id).to_string(),
+                    cwd,
+                )),
                 Err(e) => {
                     let _ = set_label("New Thread").await;
                     Err(format!("{e:#}"))
@@ -1721,6 +1798,9 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
         tx.clone(),
         (cols as usize, rows as usize),
     );
+    ui.automatic = env.is_none()
+        && start.workspace.is_none()
+        && crate::width::client_settings()["loadBalancingEnabled"] == true;
     ui.load(config, &shell);
     if let Some(project) = start.project {
         if ui.projects.iter().any(|p| p["id"] == project.as_str()) {
@@ -1762,7 +1842,7 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
     let keys = crate::scheme::keys();
     let mut input = EventStream::new();
     ui.draw();
-    let mut launched: Option<String> = None;
+    let mut launched = None;
     let result: Result<()> = async {
         loop {
             tokio::select! {
@@ -1883,11 +1963,9 @@ pub async fn run(welcome: bool, env: Option<String>, start: Start) -> Result<()>
     out("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l");
     let _ = crossterm::terminal::disable_raw_mode();
     result?;
-    let Some(thread) = launched else {
+    let Some((thread, cwd)) = launched else {
         return Ok(());
     };
-    // A project on another machine is a folder there, not here.
-    let cwd = ui.start_folder().map(str::to_string);
     let program = icons::real_exe();
     if crate::reply::own_pane()
         && let Err(e) = open_reply(&thread, cwd.as_deref(), &program).await
@@ -2066,6 +2144,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_follows_the_project_and_a_manual_pick_pins_the_machine() {
+        let mut ui = two_projects();
+        ui.projects[0]["repositoryIdentity"] = json!({"canonicalKey":"repo"});
+        ui.choose(Field::Machine, AUTO.into());
+        assert_eq!(ui.chip(Field::Machine).label, "Auto");
+        ui.mode = Mode::Existing("/work".into());
+        assert!(!ui.can_balance());
+        ui.set_project("p2".into());
+        assert!(!ui.can_balance());
+        ui.set_project("p1".into());
+        assert!(ui.can_balance());
+        ui.choose(Field::Machine, "a".into());
+        assert!(!ui.automatic);
+    }
+
+    #[test]
     fn a_model_and_effort_picked_by_hand_survive_a_change_of_project() {
         let mut ui = two_projects();
         assert_eq!(ui.settings.model, "gpt");
@@ -2153,6 +2247,19 @@ mod tests {
         assert_eq!(ui.pending.as_ref().map(|p| p.id()), Some("c"));
         ui.switched(second, loaded(&m[2]));
         assert_eq!(ui.client.id(), "c");
+    }
+
+    #[tokio::test]
+    async fn auto_can_probe_for_a_worktree_before_local_branches_arrive() {
+        let mut ui = two_projects();
+        ui.projects[0]["repositoryIdentity"] = json!({"canonicalKey":"repo"});
+        ui.mode = Mode::New;
+        ui.editor.insert("hello");
+        ui.send();
+        assert!(!ui.launching);
+        ui.choose(Field::Machine, AUTO.into());
+        ui.send();
+        assert!(ui.launching);
     }
 
     #[tokio::test]
