@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1
+
 - **Native session restoration (OSC 7577) and live theme switching (OSC 11).** Conversation panes now report signed OSC 7577 resume commands so Rex restores live T3 threads directly across server restarts instead of dropping to a bare shell. Reply also watches Rex 1.1.0+'s asynchronous OSC 11 background replies and redraws immediately when switching light/dark themes.
 - **Live tab transfers when switching sessions (`session.transfer_window`).** Switching between `merged` and `per-machine` sessions moves live thread tabs in place instead of closing and recreating them — preserving scrollback, running panes, Reply resize tracking, and Leaf viewer metadata — while falling back cleanly on older Rex servers and preserving offline machines' tabs.
 - **Open threads on remote Rex devices (`rex open`) and forward ports over Rex hosts (`rex forward`).** `/open`, **Open Thread in T3 Code**, and Find Thread's `⌥Enter` now open threads directly on the calling remote Rex device via `rex open` (falling back to a clickable link when unknown or unavailable). Automatic `localhost` dev-server forwarding now works for machines paired through a Rex host (`rex forward new`) as well as SSH hosts.
