@@ -35,24 +35,60 @@ jobs:
           [ "v$version" = "$GITHUB_REF_NAME" ] \
             || { echo "tr3x/Cargo.toml says $version, the tag says $GITHUB_REF_NAME"; exit 1; }
 
-  release:
+  # The Intel half of the universal binary, built beside the Apple silicon half in `release`.
+  mac-intel:
     needs: check
     runs-on: macos-latest
-    env:
-      NAME: tr3x-macos-universal
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - run: cargo build --release --locked -p tr3x --target aarch64-apple-darwin
+          targets: x86_64-apple-darwin
       - run: cargo build --release --locked -p tr3x --target x86_64-apple-darwin
+      # Not named tr3x-*: verify, stage and publish download everything that is.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-intel
+          path: target/x86_64-apple-darwin/release/tr3x
+          if-no-files-found: error
+          retention-days: 14
+
+  # Waits for mac-intel's binary itself instead of in a third job, which could queue minutes for
+  # a Mac runner. The two builds take about as long as each other.
+  release:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      NAME: tr3x-macos-universal
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: cargo build --release --locked -p tr3x --target aarch64-apple-darwin
+      - name: Get the Intel build
+        run: |
+          until gh run download "$GITHUB_RUN_ID" -n mac-intel -D built 2>/dev/null; do
+            state=$(gh run view "$GITHUB_RUN_ID" --json jobs \
+              -q '.jobs[] | select(.name == "mac-intel") | .conclusion' || true)
+            case "$state" in
+              failure | cancelled | timed_out | skipped) echo "mac-intel: $state"; exit 1 ;;
+            esac
+            sleep 5
+          done
       - name: Package
         run: |
           mkdir -p "dist/$NAME"
           lipo -create -output "dist/$NAME/tr3x" \
             target/aarch64-apple-darwin/release/tr3x \
-            target/x86_64-apple-darwin/release/tr3x
+            built/tr3x
+          chmod +x "dist/$NAME/tr3x" # artifacts lose the executable bit
           codesign --force --sign - "dist/$NAME/tr3x"
           lipo -info "dist/$NAME/tr3x"
           # The updater refuses a binary that doesn't say its release's version.
