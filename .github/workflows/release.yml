@@ -11,6 +11,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A tag can read caches saved on master but not ones another tag saved, so this builds
+  # master to keep compiled dependencies ready. Twice a week, since an unused cache goes after
+  # seven days, and two hours before cut-release's Sunday run. Like a run by hand, it ends at
+  # `verify`.
+  schedule:
+    - cron: "0 20 * * 0,3"
   workflow_dispatch:
 
 permissions:
@@ -44,6 +50,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-x86_64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo build --release --locked -p tr3x --target x86_64-apple-darwin
       # Not named tr3x-*: verify, stage and publish download everything that is.
       - uses: actions/upload-artifact@v4
@@ -71,6 +81,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo build --release --locked -p tr3x --target aarch64-apple-darwin
       - name: Get the Intel build
         run: |
@@ -125,6 +139,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo build --release --locked -p tr3x
       - name: Package
         run: |

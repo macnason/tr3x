@@ -57,7 +57,8 @@ deploy: run the build on a Mac beside an installed one first (above). Bump `vers
 binary says the version its release claims.
 
 Run the workflow by hand (Actions → release → Run workflow) to build and check the same archives
-without a tag; it keeps them as a run artifact and never touches a release. A failed run leaves
+without a tag; it keeps them as a run artifact and never touches a release. The same run happens
+on master twice a week, to keep compiled dependencies cached for the next tag. A failed run leaves
 at most a draft: re-run its failed jobs to retry, and the draft's files are replaced. Runs for
 one tag take turns. A tag whose release is already published (a retag) keeps its notes and has
 its files replaced. Each archive carries the licenses: `LICENSE`, t3client's upstream
