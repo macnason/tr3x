@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 jobs:
+  # Linux does every lint, the Mac's included, so the Mac runner, the slow and scarce one, only
+  # runs tests.
   check:
     strategy:
       matrix:
@@ -19,7 +21,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ runner.os == 'Linux' && 'aarch64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+        with:
+          key: lint-on-linux
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Clippy never links, so the C code in ring and aws-lc-sys doesn't need a Mac compiler:
+      # `true` stands in for it.
+      - name: cargo clippy for macOS
+        if: runner.os == 'Linux'
+        env:
+          CC_aarch64_apple_darwin: "true"
+          CXX_aarch64_apple_darwin: "true"
+          AR_aarch64_apple_darwin: "true"
+        run: cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
       - run: cargo test --locked
