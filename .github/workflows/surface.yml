@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev
 
       - name: Download the newest nightly
         run: |
@@ -42,8 +44,8 @@ jobs:
 
       - name: Compare
         run: |
-          cargo build --release --locked
-          ./target/release/tr3x surface --from "$RUNNER_TEMP/t3/t3" --label "$VERSION" \
+          cargo build --locked -p tr3x
+          ./target/debug/tr3x surface --from "$RUNNER_TEMP/t3/t3" --label "$VERSION" \
             --check tr3x/t3-surface.json --write tr3x/t3-surface.json > "$RUNNER_TEMP/report.md"
           cat "$RUNNER_TEMP/report.md"
           # A new version alone changes only the label.
@@ -56,7 +58,7 @@ jobs:
       - name: Test against it
         if: env.CHANGED
         run: |
-          if cargo test --release --locked > "$RUNNER_TEMP/test.log" 2>&1; then
+          if cargo test --locked > "$RUNNER_TEMP/test.log" 2>&1; then
             echo "TESTS=pass" >> "$GITHUB_ENV"
           else
             echo "TESTS=fail" >> "$GITHUB_ENV"
